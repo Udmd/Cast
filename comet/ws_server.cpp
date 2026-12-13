@@ -1,0 +1,352 @@
+#include "ws_server.h"
+
+#include <App.h>
+#include <libusockets.h>
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <string_view>
+#include <thread>
+#include <utility>
+
+#include "json_util.h"
+#include "logging.h"
+#include "logic_client.h"
+#include "token_open.h"
+#include "websocket_utils.h"
+#include "zvcast.pb.h"
+
+namespace zvcast {
+namespace {
+
+std::string PayloadFor(const ChatMessage& msg) {
+    return msg.content_json().empty()
+               ? fmt::format(R"({{"msg_id":"{}"}})", JsonEscape(msg.msg_id()))
+               : msg.content_json();
+}
+
+int ResolveLoopCount(int configured) {
+    if (configured > 0) return std::min(configured, 64);
+    unsigned n = std::thread::hardware_concurrency();
+    if (n == 0) n = 1;
+    return static_cast<int>(std::min(n, 64u));
+}
+
+}  // namespace
+
+struct ReadyGate {
+    std::mutex mu;  // 与 cv 一起等所有 loop listen 返回
+    std::condition_variable cv;
+    int ready{0};  // 已 listen（或失败返回）的 loop 数
+};
+
+struct WsConnContext {
+    ConnToken token;     // 本进程令牌；Unregister 后 Resolve 失败
+    int64_t user_id{0};  // 0 表示未鉴权，收到消息直接踢
+    int loop_index{0};   // upgrade 时钉死，一生不变
+    std::string conn_id;        // comet_id:boot:seq，写进 Redis route:<uid>
+    std::string pending_token;  // ?token=，open 后异步 VerifyToken，attach 后清空
+    std::atomic<bool> closed{false};  // close 后置位；异步路径 Resolve 后仍要再看
+    uWS::WebSocket<false, true, struct PerSocketData>* ws{nullptr};  // 只所属 loop 能碰
+};
+
+struct PerSocketData {
+    std::shared_ptr<WsConnContext> ctx;  // uWS 用户数据；close 后仍可能被 Resolve 锁住
+};
+
+struct WsServer::LoopSlot {
+    int index{0};        // 本 loop 下标，写入 ConnTable / ConnRef
+    std::thread thread;  // 本 loop 的 pthread，里面 app.run()
+    std::atomic<uWS::Loop*> loop{nullptr};  // 跨线程 defer 用
+    std::atomic<uWS::App*> app{nullptr};    // Stop 时 defer close
+    std::atomic<us_listen_socket_t*> listen_socket{nullptr};
+    std::shared_ptr<ReadyGate> gate;  // Start 等待各 loop listen 完成
+};
+
+WsServer::WsServer() = default;
+
+WsServer::~WsServer() { Stop(); }
+
+bool WsServer::Start(const Config& cfg, LogicClient* logic, ConnRegistry* registry) {
+    if (started_.exchange(true)) return true;
+    cfg_ = cfg;
+    logic_ = logic;
+    registry_ = registry;
+    boot_id_ = std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count());
+
+    const int n = ResolveLoopCount(cfg_.comet_ws_loops);
+    auto gate = std::make_shared<ReadyGate>();
+    loops_.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        auto slot = std::make_unique<LoopSlot>();
+        slot->index = i;
+        slot->gate = gate;
+        LoopSlot* raw = slot.get();
+        raw->thread = std::thread([this, raw] { ThreadMain(raw); });
+        loops_.push_back(std::move(slot));
+    }
+    {
+        std::unique_lock<std::mutex> lock(gate->mu);
+        gate->cv.wait(lock, [&] { return gate->ready >= n; });
+    }
+
+    int ok = 0;
+    for (const auto& slot : loops_) {
+        if (slot->listen_socket.load(std::memory_order_acquire)) ++ok;
+    }
+    if (ok <= 0) {
+        LOG_ERROR("Comet uWS listen failed on all loops");
+        Stop();
+        return false;
+    }
+    LOG_INFO("Comet uWS listening on port {} loops={}", cfg_.listen_port, ok);
+    return true;
+}
+
+void WsServer::JoinLoops() {
+    for (auto& slot : loops_) {
+        if (slot && slot->thread.joinable()) slot->thread.join();
+    }
+}
+
+void WsServer::Stop() {
+    bool expected = false;
+    if (!stopped_.compare_exchange_strong(expected, true)) {
+        JoinLoops();
+        return;
+    }
+    for (auto& slot : loops_) {
+        auto* loop = slot->loop.load(std::memory_order_acquire);
+        auto* app = slot->app.load(std::memory_order_acquire);
+        if (loop && app) loop->defer([app]() { app->close(); });
+    }
+    JoinLoops();
+}
+
+// 在所属 loop 上执行：open 回调。登记 token 后异步验 token，验完再 defer 回来挂表。
+void WsServer::HandleOpen(LoopSlot* slot, const std::shared_ptr<WsConnContext>& ctx) {
+    const ConnToken conn_token = conn_table_.Register(ctx, ctx->loop_index);
+    auto* loop = slot->loop.load(std::memory_order_acquire);
+    if (!conn_token || !loop || !logic_) {
+        ctx->ws->end(1011, "connection registration failed");
+        return;
+    }
+    ctx->token = conn_token;
+
+    auto hop = std::make_shared<TokenOpenCtx>();
+    hop->logic = logic_;
+    hop->table = &conn_table_;
+    hop->token = conn_token;
+    hop->conn_id = ctx->conn_id;
+    hop->defer = [loop](std::function<void()> fn) { loop->defer(std::move(fn)); };
+    hop->is_closed = [](const TokenOpenCtx::Owner& owner) {
+        return std::static_pointer_cast<WsConnContext>(owner)->closed.load(
+            std::memory_order_acquire);
+    };
+    hop->on_reject = [](const TokenOpenCtx::Owner& owner) {
+        auto c = std::static_pointer_cast<WsConnContext>(owner);
+        if (c->ws && !c->closed.load(std::memory_order_acquire)) {
+            c->ws->end(4001, "unauthorized");
+        }
+    };
+    hop->on_attach = [this](const TokenOpenCtx::Owner& owner, int64_t uid) {
+        auto c = std::static_pointer_cast<WsConnContext>(owner);
+        c->user_id = uid;
+        c->pending_token.clear();
+        registry_->AddConn(uid, c->token, c->loop_index);
+    };
+    hop->start(ctx->pending_token);
+}
+
+// 在所属 loop 上执行：close 回调。
+void WsServer::HandleClose(const std::shared_ptr<WsConnContext>& ctx) {
+    const ConnToken conn_token = ctx->token;
+    const int64_t user_id = ctx->user_id;
+    // close 顺序是不变量，不要调：路上的 defer / RPC 回调再 Resolve
+    // 只能看到失效 token。
+    // 1. Unregister(token)
+    conn_table_.Unregister(conn_token);
+    // 2. closed = true
+    ctx->closed.store(true, std::memory_order_release);
+    // 3. ws = nullptr，别的线程不得再碰
+    ctx->ws = nullptr;
+    // 4. RemoveConn（未鉴权 user_id==0 则跳过）
+    if (user_id > 0) registry_->RemoveConn(conn_token, user_id);
+    // 5. 异步上报下线删路由；禁止在 loop 上同步等
+    if (user_id > 0 && logic_) {
+        logic_->ReportOffline(user_id, ctx->conn_id, [](bool) {});
+    }
+}
+
+void WsServer::SendText(ConnToken token, std::string payload) {
+    SendTextMany({{token, -1}}, std::make_shared<const std::string>(std::move(payload)));
+}
+
+// 任意线程：先按 loop_index 分组，每组 defer 一次，真正 send 在所属 loop。
+// 基础版不合并：每次调用各自 defer（按 loop 合批 + cork 是 v0.9 的性能项）。
+void WsServer::SendTextMany(const std::vector<ConnRef>& targets,
+                            std::shared_ptr<const std::string> payload) {
+    const size_t n = loops_.size();
+    if (targets.empty() || !payload || n == 0) return;
+    std::vector<std::vector<ConnToken>> groups(n);
+    for (const ConnRef& ref : targets) {
+        int loop_index = ref.loop_index;
+        if (loop_index < 0 && !conn_table_.LoopIndex(ref.token, &loop_index)) {
+            continue;
+        }
+        if (loop_index < 0 || static_cast<size_t>(loop_index) >= n) continue;
+        groups[static_cast<size_t>(loop_index)].push_back(ref.token);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (groups[i].empty()) continue;
+        LoopSlot* slot = loops_[i].get();
+        auto* loop = slot->loop.load(std::memory_order_acquire);
+        if (!loop) continue;
+        loop->defer([this, slot, tokens = std::move(groups[i]), payload]() {
+            for (ConnToken token : tokens) {
+                // 已 Unregister / 错 loop / closed / ws==nullptr：跳过，绝不跨 loop 碰 ws*。
+                auto resolved = conn_table_.Resolve(token);
+                if (!resolved || resolved.loop_index != slot->index) continue;
+                auto ctx = std::static_pointer_cast<WsConnContext>(resolved.owner);
+                if (ctx->closed.load(std::memory_order_acquire) || !ctx->ws) continue;
+                ctx->ws->send(*payload, uWS::OpCode::TEXT);
+            }
+        });
+    }
+}
+
+void WsServer::PushToUsers(const ChatMessage& msg,
+                           const std::vector<int64_t>& user_ids) {
+    SendTextMany(registry_->ConnsForUsers(user_ids),
+                 std::make_shared<const std::string>(PayloadFor(msg)));
+}
+
+// 在所属 loop 上执行：只解析、start RPC，然后立刻返回。
+void WsServer::HandleText(ConnToken token, int64_t user_id,
+                          const std::string& conn_id, const std::string& payload) {
+    UpstreamMessageMeta meta;
+    if (!ParseUpstreamMessage(payload, &meta)) {
+        SendText(token, MakeWsErrorFrame("", "invalid message format"));
+        return;
+    }
+    if (meta.type != "single_chat") {
+        SendText(token, MakeWsErrorFrame(meta.client_msg_id, "unsupported type"));
+        return;
+    }
+    if (meta.to_user_id <= 0) {
+        SendText(token,
+                 MakeWsErrorFrame(meta.client_msg_id, "to_user_id must be positive"));
+        return;
+    }
+
+    UpstreamMessageRequest req;
+    req.set_from_user_id(user_id);
+    req.set_scene(SCENE_SINGLE);
+    req.set_to_user_id(meta.to_user_id);
+    req.set_client_msg_id(meta.client_msg_id);
+    req.set_comet_id(cfg_.comet_id);
+    req.set_conn_id(conn_id);
+    req.set_content_json(payload);
+
+    // 回调在 workflow 线程：只拿 token，经 SendText → defer 回所属 loop 再写。
+    const std::string client_msg_id = meta.client_msg_id;
+    const bool started = logic_->SendUpstream(
+        req, [this, token, client_msg_id](bool ok, UpstreamMessageReply rep) {
+            if (!ok) {
+                LOG_ERROR("SendUpstream failed code={} msg={}", rep.error().code(),
+                          rep.error().message());
+                SendText(token, MakeWsErrorFrame(client_msg_id, "send failed"));
+                return;
+            }
+            SendText(token, MakeWsAckFrame(client_msg_id, rep.message().msg_id()));
+        });
+    if (!started) SendText(token, MakeWsErrorFrame(client_msg_id, "send failed"));
+}
+
+void WsServer::ThreadMain(LoopSlot* slot) {
+    uWS::App app;
+    slot->loop.store(uWS::Loop::get(), std::memory_order_release);
+    slot->app.store(&app, std::memory_order_release);
+
+    const int loop_index = slot->index;
+    app.ws<PerSocketData>(
+        "/*",
+        {
+            .compression = uWS::DISABLED,
+            .maxPayloadLength = 64 * 1024,
+            .idleTimeout = 120,
+            .maxBackpressure = 64 * 1024,
+            .sendPingsAutomatically = true,
+            .upgrade =
+                [this, loop_index](auto* res, auto* req, auto* context) {
+                    // 握手线程不做 RPC：只收下 token，open 之后再异步验。
+                    // （token 明文在 URL 里会进日志，缺口 G6，v0.6 改短票。）
+                    std::string token(req->getQuery("token"));
+                    if (token.empty()) {
+                        res->writeStatus("401 Unauthorized")->end("unauthorized");
+                        return;
+                    }
+                    PerSocketData data;
+                    data.ctx = std::make_shared<WsConnContext>();
+                    data.ctx->loop_index = loop_index;
+                    data.ctx->pending_token = std::move(token);
+                    data.ctx->conn_id = fmt::format(
+                        "{}:{}:{}", cfg_.comet_id, boot_id_,
+                        conn_id_counter_.fetch_add(1, std::memory_order_relaxed));
+                    res->template upgrade<PerSocketData>(
+                        std::move(data), req->getHeader("sec-websocket-key"),
+                        req->getHeader("sec-websocket-protocol"),
+                        req->getHeader("sec-websocket-extensions"), context);
+                },
+            .open =
+                [this, slot](auto* ws) {
+                    auto* data = ws->getUserData();
+                    if (!data || !data->ctx) return;
+                    data->ctx->ws = ws;
+                    HandleOpen(slot, data->ctx);
+                },
+            .message =
+                [this](auto* ws, std::string_view message, uWS::OpCode opCode) {
+                    if (opCode != uWS::OpCode::TEXT) return;
+                    auto* data = ws->getUserData();
+                    if (!data || !data->ctx || data->ctx->user_id <= 0) {
+                        ws->end(4003, "not ready");
+                        return;
+                    }
+                    // uWS 缓冲只在本回调内有效；必须先拷成 std::string。
+                    HandleText(data->ctx->token, data->ctx->user_id,
+                               data->ctx->conn_id, std::string(message));
+                },
+            .close =
+                [this](auto* ws, int /*code*/, std::string_view /*msg*/) {
+                    auto* data = ws->getUserData();
+                    if (!data || !data->ctx) return;
+                    HandleClose(data->ctx);
+                },
+        });
+
+    const int port = cfg_.listen_port;
+    app.listen(cfg_.listen_addr, port, LIBUS_LISTEN_DEFAULT,
+               [slot, port](auto* listen_socket) {
+                   slot->listen_socket.store(listen_socket, std::memory_order_release);
+                   if (!listen_socket) {
+                       LOG_ERROR("Comet uWS listen failed on port {} loop={}", port,
+                                 slot->index);
+                   }
+               });
+    {
+        std::lock_guard<std::mutex> lock(slot->gate->mu);
+        ++slot->gate->ready;
+    }
+    slot->gate->cv.notify_all();
+
+    if (!stopped_.load(std::memory_order_acquire)) app.run();
+    slot->app.store(nullptr, std::memory_order_release);
+    slot->loop.store(nullptr, std::memory_order_release);
+}
+
+}  // namespace zvcast

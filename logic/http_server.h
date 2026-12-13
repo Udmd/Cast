@@ -1,0 +1,65 @@
+#pragma once
+
+#include "co_task.h"
+#include "config.h"
+#include "message_dao.h"
+#include "net/http_server_lite.h"
+#include "redis_store.h"
+#include "session_dao.h"
+#include "user_dao.h"
+#include "user_session_state_dao.h"
+
+#include <cstdint>
+#include <string>
+
+namespace zvcast {
+
+// Logic HTTP :9101。基础版 6 个接口 + /health：
+//   register / login                                   http_handlers_auth.cpp
+//   session/list_single / history / mark_read / unread  http_handlers_message.cpp
+//
+// 每个请求一个协程，挂在该请求的 series 上；series 跑完才回包。
+// 发消息只有 WS 一条上行，HTTP 不提供发送接口。
+class HttpApiServer {
+   public:
+    using RequestContextPtr = ::zvcast::net::RequestContextPtr;
+
+    struct Deps {
+        RedisStore* redis{nullptr};
+        UserDao* users{nullptr};
+        SessionDao* sessions{nullptr};
+        MessageDao* messages{nullptr};
+        UserSessionStateDao* states{nullptr};
+    };
+
+    HttpApiServer(uint16_t port, Deps deps, const Config& config);
+
+    bool start() { return server_.start(); }
+    void stop() { server_.stop(); }
+
+   private:
+    using Handler = co::Task<void> (HttpApiServer::*)(RequestContextPtr);
+
+    void onRequest(const RequestContextPtr& ctx);
+
+    co::Task<void> handleLogin(RequestContextPtr ctx);
+    co::Task<void> handleRegister(RequestContextPtr ctx);
+    co::Task<void> handleSingleSessionList(RequestContextPtr ctx);
+    co::Task<void> handleHistory(RequestContextPtr ctx);
+    co::Task<void> handleMarkRead(RequestContextPtr ctx);
+    co::Task<void> handleUnread(RequestContextPtr ctx);
+
+    // 从 Authorization: Bearer <token> 取 token 查 Redis。失败已回 401，返回 0。
+    co::Task<int64_t> Authenticate(RequestContextPtr ctx);
+    // 单聊 session_id 必须包含本人（防越权读别人的会话）。失败已回错，返回 false。
+    bool CheckSessionAccess(const RequestContextPtr& ctx, int64_t user_id,
+                            const std::string& session_id);
+    // 登录 / 注册成功后发 token 并回包。
+    co::Task<void> IssueToken(RequestContextPtr ctx, int64_t user_id,
+                              std::string name);
+
+    Deps deps_;
+    ::zvcast::net::HttpServerLite server_;  // workflow HTTP 监听
+};
+
+}  // namespace zvcast

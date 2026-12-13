@@ -1,0 +1,64 @@
+import { useCallback } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { Avatar } from '../../components/Avatar';
+import { EmptyState, ErrorState, LoadingState } from '../../components/LoadState';
+import { useActiveSession, useConversation, useMarkRead, useSender } from '../../realtime/hooks';
+import { singleSessionId } from '../../realtime/messages';
+import { useSession } from '../../stores/auth-store';
+import { ChatHeader } from './ChatHeader';
+import { Composer } from './Composer';
+import { useSendBlockedReason } from './ConnectionBadge';
+import { MessageList } from './MessageList';
+import { CHAT_HOME } from './paths';
+
+export const peerName = (id: number) => `用户 ${id}`;
+
+export function SingleConversation({ peerId }: { peerId: number }) {
+  const session = useSession();
+  const navigate = useNavigate();
+  const sessionId = singleSessionId(session.userId, peerId);
+  useActiveSession(sessionId);
+  const conversation = useConversation(sessionId);
+  useMarkRead(sessionId, conversation.items);
+  const { send, retry } = useSender(peerId, sessionId);
+  const blockedReason = useSendBlockedReason();
+  const nameOf = useCallback((id: number) => peerName(id), []);
+
+  return (
+    <>
+      <ChatHeader
+        onBack={() => navigate(CHAT_HOME)}
+        avatar={<Avatar id={peerId} size={38} />}
+        title={peerName(peerId)}
+        subtitle={
+          <>
+            <span>私聊</span>
+            <span>UID {peerId}</span>
+          </>
+        }
+      />
+      {conversation.isLoading ? (
+        <LoadingState label="正在加载消息…" />
+      ) : conversation.error ? (
+        <ErrorState error={conversation.error} onRetry={() => void conversation.refetch()} />
+      ) : (
+        <MessageList
+          items={conversation.items}
+          selfId={session.userId}
+          selfName={session.name}
+          nameOf={nameOf}
+          hasMore={conversation.hasMore}
+          loadingMore={conversation.loadingMore}
+          onLoadMore={() => void conversation.loadMore()}
+          onRetry={retry}
+          empty={<EmptyState title="还没有消息" description="打个招呼，开始聊天吧" />}
+        />
+      )}
+      <Composer
+        onSend={(text) => void send(text)}
+        blockedReason={blockedReason}
+        placeholder={`发消息给 ${peerName(peerId)}`}
+      />
+    </>
+  );
+}

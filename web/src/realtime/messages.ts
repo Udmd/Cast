@@ -1,0 +1,140 @@
+import type { RawHistoryMessage } from '../api/types';
+
+/* ---------- 会话 ID ---------- */
+
+/** 单聊会话 ID：single:<小 uid>:<大 uid>，与 Logic MakeSingleSessionId 一致 */
+export function singleSessionId(a: number, b: number) {
+  return `single:${Math.min(a, b)}:${Math.max(a, b)}`;
+}
+
+/** msg_id 形如 <session_id>-<msg_seq> */
+export function splitMsgId(msgId: string | undefined) {
+  if (!msgId) return null;
+  const index = msgId.lastIndexOf('-');
+  if (index <= 0) return null;
+  const seq = Number(msgId.slice(index + 1));
+  if (!Number.isInteger(seq)) return null;
+  return { sessionId: msgId.slice(0, index), seq };
+}
+
+/** 本端生成的 client_msg_id：同 ID 同内容重发时服务端复用原 msg_seq（幂等） */
+export function newClientMsgId() {
+  const random =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 12)
+      : Math.random().toString(36).slice(2, 14);
+  return `${Date.now().toString(36)}-${random}`;
+}
+
+/* ---------- 消息内容 ---------- */
+
+function parseMaybeJson(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return value;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return value;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 从各种形态的 content 中取出正文：
+ * - "hi"：WS 上行的 content 原文
+ * - {"text":"hi"}：早期客户端
+ * - {"type":"single_chat","content":"hi",...}：落盘的整帧
+ */
+export function extractText(content: unknown): string {
+  const value = parseMaybeJson(content);
+  if (value === null || value === undefined || value === '') return '[空消息]';
+  if (typeof value === 'string') return value;
+  if (!isRecord(value)) return JSON.stringify(value);
+  if (typeof value.text === 'string') return value.text;
+  const inner = parseMaybeJson(value.content);
+  if (typeof inner === 'string') return inner;
+  if (isRecord(inner) && typeof inner.text === 'string') return inner.text;
+  return JSON.stringify(value);
+}
+
+/* ---------- 时间线条目 ---------- */
+
+export type MessageStatus = 'sending' | 'sent' | 'failed';
+
+export interface ChatMessage {
+  /** 渲染与去重用的稳定键：有 client_msg_id 时用发送者 + client_msg_id，确认前后不变 */
+  key: string;
+  sessionId: string;
+  msgId?: string;
+  seq?: number;
+  clientMsgId?: string;
+  senderId: number;
+  text: string;
+  time: number;
+  status: MessageStatus;
+  error?: string;
+}
+
+export function messageKey(senderId: number, clientMsgId?: string, msgId?: string) {
+  if (clientMsgId) return `c:${senderId}:${clientMsgId}`;
+  return `m:${msgId ?? Math.random().toString(36).slice(2)}`;
+}
+
+export function messageFromHistory(raw: RawHistoryMessage, sessionId: string): ChatMessage {
+  const senderId = Number(raw.sender_id);
+  const clientMsgId = raw.client_msg_id || undefined;
+  return {
+    key: messageKey(senderId, clientMsgId, raw.msg_id),
+    sessionId,
+    msgId: raw.msg_id,
+    seq: Number(raw.msg_seq),
+    clientMsgId,
+    senderId,
+    text: extractText(raw.content),
+    time: Number(raw.timestamp_ms) || Date.now(),
+    status: 'sent',
+  };
+}
+
+/**
+ * 合并历史与实时条目：
+ * 历史按 msg_seq 升序；实时条目保持到达顺序接在后面，已出现在历史中的（同 msg_id 或同 key）去掉。
+ */
+export function mergeTimeline(history: ChatMessage[], live: ChatMessage[]): ChatMessage[] {
+  const byKey = new Map<string, ChatMessage>();
+  for (const item of history) byKey.set(item.key, item);
+  const sorted = [...byKey.values()].sort((a, b) => seqOf(a) - seqOf(b) || a.time - b.time);
+  const msgIds = new Set<string>();
+  for (const item of sorted) if (item.msgId) msgIds.add(item.msgId);
+  const tail = live.filter(
+    (item) => !byKey.has(item.key) && !(item.msgId && msgIds.has(item.msgId)),
+  );
+  return [...sorted, ...tail];
+}
+
+function seqOf(item: ChatMessage) {
+  return item.seq ?? Number.MAX_SAFE_INTEGER;
+}
+
+/** 同 key 合并（本端待确认消息被 ACK / 服务端回推补全），否则追加；超过 limit 丢弃最旧的 */
+export function upsertItem(list: ChatMessage[], item: ChatMessage, limit = 500): ChatMessage[] {
+  const index = list.findIndex((entry) => entry.key === item.key);
+  if (index >= 0) {
+    const next = [...list];
+    next[index] = { ...list[index], ...item };
+    return next;
+  }
+  const next = [...list, item];
+  return next.length > limit ? next.slice(next.length - limit) : next;
+}
+
+/** 时间线中已确认消息的最大 msg_seq，用于已读游标 */
+export function maxSeq(items: ChatMessage[]) {
+  let max = 0;
+  for (const item of items) if (item.seq && item.seq > max) max = item.seq;
+  return max;
+}

@@ -1,0 +1,119 @@
+// ZVCast 基础版 v0.1 内部契约：4 个 RPC。
+//
+//   LogicService  - Comet → Logic：鉴权写路由、上行、下线（SRPC 一元）
+//   CometService  - Job → Comet：下行推送（SRPC 一元 PushToComet）
+//
+// Logic → Job 走 Kafka（topic push_to_comet），不另开 RPC。PushToCometRequest
+// 既是 Kafka 载荷，也是 Job → Comet 的 RPC 参数。
+// 不要写 proto stream：srpc 生成不出可用的 gRPC streaming；上行 ACK 要等
+// Kafka acks=all，流式也帮不上忙。
+//
+// 演进规则：字段只增不改；删掉的编号用 reserved 占住。
+
+syntax = "proto3";
+
+package zvcast;
+
+// 业务场景。基础版只有单聊；聊天室（v0.4）加回 SCENE_CHATROOM = 2。
+enum Scene {
+  SCENE_UNSPECIFIED = 0;
+  SCENE_SINGLE = 1;     // 单聊。session_id = single:{min_uid}:{max_uid}
+  reserved 2, 3;
+}
+
+// ChatMessage.msg_type。WS 帧 type 是另一套字符串，到 Logic 后落到这里。
+enum MsgType {
+  MSG_TYPE_UNSPECIFIED = 0;
+  MSG_TYPE_TEXT = 1;
+  MSG_TYPE_SYSTEM = 2;
+  reserved 3, 4;
+}
+
+message ErrorInfo {
+  int32 code = 1;      // 0 成功；非 0 业务失败（400/401/500 等）
+  string message = 2;
+}
+
+// 内部流转、Kafka、落盘共用的消息体。浏览器看到的是 content_json（推送帧）。
+message ChatMessage {
+  string msg_id = 1;         // 服务端唯一 ID：{session_id}-{msg_seq}
+  string session_id = 2;
+  int64 msg_seq = 3;         // 会话内 Redis INCR
+  int64 sender_id = 4;
+  int64 timestamp_ms = 5;
+  MsgType msg_type = 6;
+  string content_json = 7;   // 推送帧 JSON，Comet 原样下发
+  string client_msg_id = 8;  // 客户端 ID：只用于 ACK 匹配（基础版不做幂等）
+}
+
+// ========== LogicService（Comet → Logic :9100）==========
+
+message VerifyTokenRequest {
+  string token = 1;            // 登录 token（Redis token:{token} → uid）
+  string comet_id = 2;
+  string conn_id = 3;
+  reserved 4, 5;
+}
+
+message VerifyTokenReply {
+  ErrorInfo error = 1;
+  int64 user_id = 2;           // 鉴权成功后的 uid；同时已写入 route:{uid}
+}
+
+message UpstreamMessageRequest {
+  int64 from_user_id = 1;
+  string client_msg_id = 2;
+  Scene scene = 3;
+  int64 to_user_id = 4;        // SCENE_SINGLE 对端
+  reserved 5, 6, 7;
+  string content_json = 8;     // 浏览器上行的整帧 JSON
+  string comet_id = 9;         // 来源 Comet（基础版只用于日志）
+  string conn_id = 10;
+}
+
+message UpstreamMessageReply {
+  ErrorInfo error = 1;
+  ChatMessage message = 2;     // 成功后带回 msg_id / msg_seq，Comet 据此 ACK
+}
+
+message UserOfflineRequest {
+  int64 user_id = 1;
+  string comet_id = 2;
+  string conn_id = 3;          // 只删这一条连接的路由，不是踢掉该用户全部端
+}
+
+message SimpleReply {
+  ErrorInfo error = 1;
+}
+
+service LogicService {
+  rpc VerifyToken(VerifyTokenRequest) returns (VerifyTokenReply);
+  rpc SendUpstreamMessage(UpstreamMessageRequest) returns (UpstreamMessageReply);  // 等到 Kafka acks=all 才成功
+  rpc UserOffline(UserOfflineRequest) returns (SimpleReply);
+}
+
+// ========== Kafka 载荷 / CometService（Job → Comet :9205）==========
+
+message FanoutTarget {
+  int64 user_id = 1;           // 该 Comet 上要推的用户
+}
+
+// Kafka value（key = session_id）。Push 组和 Persist 组读同一条记录：
+//   Push 组按 targets 查 route:{uid}，逐台 Comet 调 PushToComet（comet_id 填目标）；
+//   Persist 组把 message 写进 MySQL。
+message PushToCometRequest {
+  string comet_id = 1;         // Job → Comet RPC 时填目标 Comet；Kafka 记录里为空
+  ChatMessage message = 2;
+  repeated FanoutTarget targets = 3;  // 要推的用户（单聊 = 对端）
+  Scene scene = 4;
+  int64 to_user_id = 5;
+  reserved 6, 7, 8, 9;
+}
+
+message PushToCometReply {
+  ErrorInfo error = 1;
+}
+
+service CometService {
+  rpc PushToComet(PushToCometRequest) returns (PushToCometReply);
+}

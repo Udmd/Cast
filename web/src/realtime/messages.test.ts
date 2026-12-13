@@ -1,0 +1,93 @@
+import { describe, expect, it } from 'vitest';
+import {
+  extractText,
+  maxSeq,
+  mergeTimeline,
+  messageFromHistory,
+  singleSessionId,
+  splitMsgId,
+  type ChatMessage,
+} from './messages';
+
+function chat(partial: Partial<ChatMessage>): ChatMessage {
+  return {
+    key: partial.key ?? `m:${partial.msgId}`,
+    sessionId: 'single:1:2',
+    senderId: 1,
+    text: 'x',
+    time: 0,
+    status: 'sent',
+    ...partial,
+  };
+}
+
+describe('session ids', () => {
+  it('orders single-chat peers like the server', () => {
+    expect(singleSessionId(7, 3)).toBe('single:3:7');
+    expect(singleSessionId(3, 7)).toBe('single:3:7');
+  });
+
+  it('splits msg_id into session and seq', () => {
+    expect(splitMsgId('single:1:2-16')).toEqual({ sessionId: 'single:1:2', seq: 16 });
+    expect(splitMsgId('bad')).toBeNull();
+    expect(splitMsgId(undefined)).toBeNull();
+  });
+});
+
+describe('extractText', () => {
+  it('handles every content shape the backend produces', () => {
+    expect(extractText('hi')).toBe('hi');
+    expect(extractText({ text: 'hi' })).toBe('hi');
+    expect(extractText('{"text":"hi"}')).toBe('hi');
+    expect(extractText({ type: 'single_chat', content: 'hi', msg_id: 'x' })).toBe('hi');
+    expect(extractText({ type: 'single_chat', content: { text: 'hi' } })).toBe('hi');
+    expect(extractText('')).toBe('[空消息]');
+    expect(extractText('{not json')).toBe('{not json');
+  });
+});
+
+describe('history mapping', () => {
+  it('maps a persisted message', () => {
+    const item = messageFromHistory(
+      {
+        msg_id: 'single:1:2-15',
+        client_msg_id: 'c1',
+        msg_seq: 15,
+        sender_id: 1,
+        timestamp_ms: 1000,
+        msg_type: 'text',
+        content: 'ws-hello',
+      },
+      'single:1:2',
+    );
+    expect(item).toMatchObject({
+      key: 'c:1:c1',
+      seq: 15,
+      senderId: 1,
+      text: 'ws-hello',
+      time: 1000,
+      status: 'sent',
+    });
+  });
+});
+
+describe('mergeTimeline', () => {
+  it('sorts history by seq and drops live items already in history', () => {
+    const history = [chat({ msgId: 'a-2', seq: 2 }), chat({ msgId: 'a-1', seq: 1 })];
+    const live = [
+      chat({ key: 'c:1:x', msgId: 'a-2', seq: 2 }),
+      chat({ key: 'c:1:y', clientMsgId: 'y', status: 'sending' }),
+    ];
+    const merged = mergeTimeline(history, live);
+    expect(merged.map((item) => item.key)).toEqual(['m:a-1', 'm:a-2', 'c:1:y']);
+  });
+
+  it('dedupes overlapping history pages by key', () => {
+    const page = chat({ msgId: 'a-5', seq: 5 });
+    expect(mergeTimeline([page, { ...page }], [])).toHaveLength(1);
+  });
+
+  it('computes the read cursor from confirmed messages only', () => {
+    expect(maxSeq([chat({ seq: 4 }), chat({ seq: 9 }), chat({ status: 'sending' })])).toBe(9);
+  });
+});

@@ -1,0 +1,264 @@
+.app-shell {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ---------- 顶栏 ---------- */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 56px;
+  padding: 0 24px;
+  background: #ffffffe0;
+  backdrop-filter: saturate(180%) blur(12px);
+  -webkit-backdrop-filter: saturate(180%) blur(12px);
+  border-bottom: 1px solid var(--border);
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.brand:hover {
+  color: var(--text);
+}
+
+.spacer {
+  flex: 1;
+}
+
+.mobile-menu-button {
+  display: none !important;
+}
+
+/* ---------- 账号菜单 ---------- */
+.account-button {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.account-button:hover {
+  background: var(--elevated);
+}
+
+.account-name {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-menu {
+  width: 200px;
+  padding: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-menu);
+}
+
+.account-menu-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 4px;
+  padding: 8px 10px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.account-menu-head strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-menu-head span {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.account-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.account-menu-item:hover {
+  background: var(--elevated);
+  color: var(--danger);
+}
+
+/* ---------- 侧栏与内容 ---------- */
+.app-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.sidebar {
+  position: sticky;
+  top: 56px;
+  flex: none;
+  width: 220px;
+  height: calc(100vh - 56px);
+  height: calc(100dvh - 56px);
+  padding: 16px 12px;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+}
+
+.side-menu.ant-menu {
+  border-inline-end: 0 !important;
+  background: transparent;
+}
+
+.side-menu .ant-menu-item {
+  position: relative;
+  height: 42px;
+  margin: 2px 0;
+  width: 100%;
+  font-weight: 500;
+}
+
+.side-menu .ant-menu-item-selected {
+  font-weight: 600;
+}
+
+.side-menu .ant-menu-item-selected::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
+}
+
+.content {
+  flex: 1;
+  min-width: 0;
+}
+
+.content-inner {
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: 24px;
+}
+
+.nav-drawer .ant-drawer-content {
+  background: var(--surface);
+}
+
+.nav-drawer .ant-drawer-body {
+  padding: 12px;
+}
+
+/* ---------- 顶栏连接状态 ---------- */
+.conn-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.conn-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--border-strong);
+}
+
+.conn-badge.ok .conn-dot {
+  background: var(--success);
+  box-shadow: 0 0 0 3px #139a5b26;
+}
+
+.conn-badge.pending .conn-dot {
+  background: var(--accent);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.conn-badge.warn {
+  border-color: #f0b42980;
+  color: #8a5a00;
+}
+
+.conn-badge.warn .conn-dot {
+  background: var(--warning);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (max-width: 760px) {
+  .topbar {
+    gap: 8px;
+    padding: 0 12px;
+  }
+
+  .mobile-menu-button {
+    display: inline-flex !important;
+  }
+
+  .sidebar {
+    display: none;
+  }
+
+  .account-name {
+    display: none;
+  }
+
+  .conn-text {
+    display: none;
+  }
+
+  .conn-badge {
+    padding: 0 9px;
+  }
+
+  .content-inner {
+    padding: 16px;
+  }
+}

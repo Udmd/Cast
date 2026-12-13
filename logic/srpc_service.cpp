@@ -1,0 +1,76 @@
+#include "srpc_service.h"
+
+#include "logging.h"
+#include "logic_handler.h"
+#include "wf_runtime.h"
+#include "zvcast.srpc.h"
+
+namespace zvcast {
+
+class LogicSrpcService::Impl : public LogicService::Service {
+   public:
+    Impl(RedisStore* redis, KafkaProducer* producer) : handler_(redis, producer) {}
+
+    // 协程在当前线程立刻开跑，第一次 co_await 时把 Redis / Kafka 任务挂到
+    // ctx->get_series() 上返回；series 跑完 srpc 才回包。
+    void VerifyToken(VerifyTokenRequest* request, VerifyTokenReply* response,
+                     srpc::RPCContext* ctx) override {
+        co::Spawn(handler_.VerifyToken(ctx->get_series(), request, response));
+    }
+
+    void SendUpstreamMessage(UpstreamMessageRequest* request,
+                             UpstreamMessageReply* response,
+                             srpc::RPCContext* ctx) override {
+        co::Spawn(handler_.SendUpstream(ctx->get_series(), request, response));
+    }
+
+    void UserOffline(UserOfflineRequest* request, SimpleReply* response,
+                     srpc::RPCContext* ctx) override {
+        co::Spawn(handler_.UserOffline(ctx->get_series(), request, response));
+    }
+
+    bool Start(const std::string& addr, int port) {
+        InitWorkflowRuntime();
+        server_ = std::make_unique<srpc::SRPCServer>();
+        if (server_->add_service(this) != 0) {
+            LOG_ERROR("Logic srpc add_service failed");
+            return false;
+        }
+        const auto p = static_cast<unsigned short>(port);
+        const int rc = (addr.empty() || addr == "0.0.0.0")
+                           ? server_->start(p)
+                           : server_->start(addr.c_str(), p);
+        if (rc != 0) {
+            LOG_ERROR("Logic srpc Start failed on {}:{}", addr, port);
+            return false;
+        }
+        LOG_INFO("Logic srpc server listening on {}:{}", addr, port);
+        return true;
+    }
+
+    void Stop() {
+        if (server_) {
+            server_->stop();
+            server_.reset();
+        }
+    }
+
+   private:
+    LogicHandler handler_;
+    std::unique_ptr<srpc::SRPCServer> server_;
+};
+
+LogicSrpcService::LogicSrpcService(RedisStore* redis, KafkaProducer* producer)
+    : impl_(std::make_unique<Impl>(redis, producer)) {}
+
+LogicSrpcService::~LogicSrpcService() { Stop(); }
+
+bool LogicSrpcService::Start(const std::string& addr, int port) {
+    return impl_ && impl_->Start(addr, port);
+}
+
+void LogicSrpcService::Stop() {
+    if (impl_) impl_->Stop();
+}
+
+}  // namespace zvcast

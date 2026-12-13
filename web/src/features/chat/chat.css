@@ -1,0 +1,373 @@
+/* ---------- 双栏外壳：左会话列表 + 右消息区 ---------- */
+.chat-shell {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  height: calc(100vh - 56px - 48px);
+  height: calc(100dvh - 56px - 48px);
+  min-height: 480px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.chat-aside {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+}
+
+.chat-aside-head {
+  padding: 16px 16px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.chat-aside-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.chat-aside-title h1 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.chat-aside-title h1 .icon-tile {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+}
+
+.chat-aside-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.conv-list {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 8px;
+  list-style: none;
+  overflow-y: auto;
+}
+
+.conv-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px;
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.conv-item:hover {
+  background: var(--elevated);
+}
+
+.conv-item.active {
+  background: var(--accent-soft);
+}
+
+.conv-item.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
+}
+
+.conv-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.conv-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 600;
+}
+
+.conv-title span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conv-sub {
+  display: block;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conv-list .state-panel {
+  min-height: 200px;
+  padding: 24px 8px;
+}
+
+/* ---------- 消息区 ---------- */
+.chat-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--canvas);
+}
+
+.chat-main > .state-panel {
+  flex: 1;
+}
+
+.chat-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 64px;
+  padding: 10px 20px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.chat-back {
+  display: none !important;
+}
+
+.chat-header-title {
+  min-width: 0;
+}
+
+.chat-header-title h2 {
+  margin: 0;
+  overflow: hidden;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-header-title > span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.message-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.message-scroll {
+  height: 100%;
+  padding: 8px 20px 16px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.history-edge {
+  padding: 8px 0 4px;
+  color: var(--text-3);
+  font-size: 12px;
+  text-align: center;
+}
+
+.time-divider {
+  margin: 14px 0 6px;
+  color: var(--text-3);
+  font-size: 12px;
+  text-align: center;
+}
+
+.msg-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 10px 0;
+}
+
+.msg-row.mine {
+  flex-direction: row-reverse;
+}
+
+.msg-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  max-width: min(560px, 74%);
+}
+
+.msg-row.mine .msg-body {
+  align-items: flex-end;
+}
+
+.msg-meta {
+  margin-bottom: 4px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+/* 自己的消息不重复显示名字 */
+.msg-row.mine .msg-meta {
+  display: none;
+}
+
+.msg-bubble {
+  padding: 9px 13px;
+  border: 1px solid var(--border);
+  border-radius: 4px 12px 12px 12px;
+  background: var(--surface);
+  color: var(--text);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  box-shadow: 0 1px 2px #12233d0a;
+}
+
+.msg-row.mine .msg-bubble {
+  border-color: transparent;
+  border-radius: 12px 4px 12px 12px;
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 4px 12px #0a64e82e;
+}
+
+.msg-row.mine[data-status='sending'] .msg-bubble {
+  opacity: 0.72;
+}
+
+.msg-row.mine[data-status='failed'] .msg-bubble {
+  background: #fdecec;
+  color: var(--text);
+  box-shadow: none;
+}
+
+.msg-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.msg-status.failed {
+  color: var(--danger);
+}
+
+.msg-status .ant-btn {
+  height: auto;
+  padding: 0 2px;
+  font-size: 12px;
+}
+
+.new-message-pill {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: var(--shadow-primary);
+  transform: translateX(-50%);
+  cursor: pointer;
+}
+
+.composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 12px 16px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+
+.composer textarea.ant-input {
+  min-height: 40px;
+  padding-block: 8px;
+  resize: none;
+}
+
+.spin {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------- 窄屏：列表与消息区二选一 ---------- */
+@media (max-width: 760px) {
+  .chat-shell {
+    grid-template-columns: 1fr;
+    height: calc(100vh - 56px - 32px);
+    height: calc(100dvh - 56px - 32px);
+    min-height: 420px;
+  }
+
+  .chat-shell.has-active .chat-aside,
+  .chat-shell:not(.has-active) .chat-main {
+    display: none;
+  }
+
+  .chat-aside {
+    border-right: 0;
+  }
+
+  .chat-back {
+    display: inline-flex !important;
+    margin-left: -8px;
+  }
+
+  .chat-header {
+    padding: 8px 12px;
+  }
+
+  .message-scroll {
+    padding: 8px 12px 12px;
+  }
+
+  .msg-body {
+    max-width: 82%;
+  }
+
+  .composer {
+    padding: 10px 12px;
+  }
+}

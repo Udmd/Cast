@@ -1,0 +1,67 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace zvcast {
+
+// 全进程共用的 key=value 文本配置。默认值写在成员上，LoadConfig 只覆盖文件里出现的项。
+// http_port / comet_grpc_port 未写时，按最终 listen_port 推导（+1 / +100）。
+//
+// 基础版：每种进程一个实例，地址全部写在 conf 里（没有 etcd）。
+struct Config {
+    // ---- 监听 ----
+    std::string listen_addr{"0.0.0.0"};  // Comet WS / Logic RPC 绑定地址
+    int listen_port{9000};               // 主监听端口（Comet=WS，Logic=RPC）
+    int http_port{9001};                 // Logic HTTP；未配置则 listen_port+1
+    std::string logic_grpc_target{"127.0.0.1:9100"};  // Comet 连 Logic 的地址
+
+    // ---- Kafka ----
+    std::string kafka_brokers{"127.0.0.1:9092"};  // host:port,host:port
+    std::string kafka_push_topic{"push_to_comet"};  // 唯一的 topic
+    std::string kafka_consumer_group{"zvcast_group"};  // 基名；Job 再拼 _push/_persist
+    std::string kafka_compression{"none"};  // none / lz4 / snappy / gzip / zstd
+
+    // ---- Redis（单机）----
+    std::string redis_host{"127.0.0.1"};
+    int redis_port{6379};
+    std::string redis_password;  // 空 = 无密码
+    int redis_db{0};
+    int redis_rw_timeout_ms{2000};
+
+    // ---- MySQL ----
+    std::string mysql_host{"127.0.0.1"};
+    int mysql_port{3306};
+    std::string mysql_user{"root"};
+    std::string mysql_password;  // 空 = 无密码
+    std::string mysql_db{"zvcast"};
+
+    // ---- Comet ----
+    std::string comet_id{"comet-1"};
+    // Job 用：comet_id → Push 地址，格式 id=host:port,id2=host:port
+    std::string comet_targets;
+    int comet_grpc_port{9100};  // Comet Push 端口；未配置则 listen_port+100
+    int comet_ws_loops{0};      // uWS 事件循环数；0 = hardware_concurrency
+
+    // ---- Job ----
+    // 同一 partition 内连续相同 Kafka key 合并进一次回调；1 = 逐条。
+    int job_max_batch{32};
+
+    // ---- HTTP ----
+    int http_max_concurrency{512};
+
+    // ---- workflow 全局线程 ----
+    int poller_threads{4};    // 网络轮询
+    int handler_threads{64};  // 业务回调
+    int compute_threads{0};   // 0 = 不启 WFGoTask 线程池
+
+    // ---- 日志 / CORS ----
+    // TRACE=0 DEBUG=1 INFO=2 WARN=3 ERROR=4 FATAL(=critical)=5；可写数字或名称。
+    int log_level{2};
+    std::string cors_allow_origin{"*"};
+};
+
+// 简单 key=value 文本配置。缺文件或脏值时回退成员默认值，不抛异常。
+Config LoadConfig(const std::string& path);
+
+}  // namespace zvcast

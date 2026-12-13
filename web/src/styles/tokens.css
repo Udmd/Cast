@@ -1,0 +1,49 @@
+/* 设计令牌：与 src/styles/theme.ts 保持一致（theme.test.ts 会校验） */
+:root {
+  --canvas: #f3f5f9;
+  --surface: #ffffff;
+  --elevated: #f0f2f6;
+  --border: #e3e6ec;
+  --border-strong: #c4cad4;
+  --text: #1d2129;
+  --text-2: #4e5969;
+  --text-3: #6b7685;
+  --accent: #0a64e8;
+  --accent-hover: #0856c4;
+  --accent-soft: #e6f0ff;
+  --navy: #12233d;
+  --danger: #d93a40;
+  --success: #139a5b;
+  --warning: #f0b429;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-pill: 999px;
+
+  --shadow-card: 0 8px 30px #12233d0f;
+  --shadow-hover: 0 12px 30px #12233d1a;
+  --shadow-popover: 0 18px 50px #12233d24;
+  --shadow-menu: 0 8px 28px #0000002e;
+  --shadow-primary: 0 14px 30px #0a64e859;
+
+  --accent-gradient: linear-gradient(135deg, #4d94ff, #0a64e8);
+  --font: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+}
+
+/* 沉浸式深色：公开分享查看页 */
+.immersive {
+  --canvas: #1f2126;
+  --surface: #2a2d34;
+  --elevated: #353941;
+  --border: #3d414a;
+  --border-strong: #585d69;
+  --text: #eceff3;
+  --text-2: #b4bbc6;
+  --text-3: #9aa2ae;
+  --accent: #4d94ff;
+  --accent-hover: #3d84f0;
+  --accent-soft: #1d3560;
+  --success: #2fc77f;
+}

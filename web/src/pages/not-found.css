@@ -1,0 +1,48 @@
+.not-found {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 28px;
+  padding: 24px 16px;
+  background:
+    linear-gradient(rgba(10, 60, 140, 0.045) 1px, transparent 1px) 0 0 / 44px 44px,
+    linear-gradient(90deg, rgba(10, 60, 140, 0.045) 1px, transparent 1px) 0 0 / 44px 44px,
+    #f3f6fb;
+}
+
+.not-found-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: min(100%, 380px);
+  padding: 32px 28px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-popover);
+  text-align: center;
+}
+
+.not-found-code {
+  margin: 14px 0 0;
+  font-size: 44px;
+  font-weight: 700;
+  line-height: 1;
+  background: linear-gradient(100deg, #12233d 20%, #0a64e8 80%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.not-found-card h1 {
+  margin: 10px 0 4px;
+  font-size: 20px;
+}
+
+.not-found-card p:not(.not-found-code) {
+  margin: 0 0 18px;
+  color: var(--text-3);
+}
