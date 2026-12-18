@@ -27,6 +27,11 @@ export interface CometSocketOptions {
   token: string;
   /** 握手失败或 4001 关闭后用 HTTP 复核 token；返回 false 表示已失效 */
   verifyToken: (token: string) => Promise<boolean>;
+  /**
+   * WS 打开后的就绪门槛（Web 端用来先调 /api/sync 补拉）。返回的 Promise resolve 前
+   * 不对外报告 open、不处理下行帧、不接受发送；期间到达的帧先缓存，resolve 后按序分发。
+   */
+  onConnected?: () => Promise<void> | void;
   onFrame?: (frame: DownFrame) => void;
   onState?: (state: ConnectionState) => void;
   onUnauthorized?: () => void;
@@ -69,6 +74,8 @@ export class CometSocket {
   private generation = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
+  private ready = true;
+  private pendingFrames: string[] = [];
   private readonly pending = new Map<string, PendingAck>();
   private current: ConnectionState = { status: 'idle', attempt: 0, retryAt: null };
 
@@ -132,6 +139,8 @@ export class CometSocket {
 
   private teardown(reason: string) {
     this.generation += 1;
+    this.ready = true;
+    this.pendingFrames = [];
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     if (this.ws) {
@@ -174,16 +183,51 @@ export class CometSocket {
     socket.onopen = () => {
       if (generation !== this.generation) return;
       opened = true;
-      this.setState({ status: 'open', attempt: 0, retryAt: null });
+      const hook = this.options.onConnected;
+      if (!hook) {
+        this.ready = true;
+        this.setState({ status: 'open', attempt: 0, retryAt: null });
+        return;
+      }
+      // 同步（首次/重连补拉）完成前不报告 open，下行帧先缓存。
+      this.ready = false;
+      let gate: Promise<void>;
+      try {
+        gate = Promise.resolve(hook());
+      } catch (error) {
+        gate = Promise.reject(error);
+      }
+      void gate.then(
+        () => {
+          if (generation !== this.generation || this.ws !== socket) return;
+          this.ready = true;
+          this.setState({ status: 'open', attempt: 0, retryAt: null });
+          const frames = this.pendingFrames;
+          this.pendingFrames = [];
+          for (const data of frames) this.handleMessage(data);
+        },
+        () => {
+          if (generation !== this.generation || this.ws !== socket) return;
+          this.teardown('同步失败');
+          if (this.running) this.scheduleRetry();
+        },
+      );
     };
     socket.onmessage = (event) => {
       if (generation !== this.generation) return;
-      this.handleMessage(String(event.data));
+      const data = String(event.data);
+      if (!this.ready) {
+        this.pendingFrames.push(data);
+        return;
+      }
+      this.handleMessage(data);
     };
     socket.onerror = () => undefined;
     socket.onclose = (event) => {
       if (generation !== this.generation) return;
       this.ws = null;
+      this.ready = true;
+      this.pendingFrames = [];
       this.failPending('连接已断开，请重试');
       if (!this.running) return;
       if (!opened || event.code === CLOSE_UNAUTHORIZED) {

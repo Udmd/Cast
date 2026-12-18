@@ -1,5 +1,11 @@
 import { post, type AuthOption } from './client';
-import type { RawHistoryMessage, RawSingleSession, SingleSession } from './types';
+import type {
+  RawHistoryMessage,
+  RawSingleSession,
+  RawSyncResponse,
+  RawSyncSession,
+  SingleSession,
+} from './types';
 
 export async function listSingleSessions(auth?: AuthOption): Promise<SingleSession[]> {
   const raw = await post<{ sessions?: RawSingleSession[] }>('/api/session/list_single', {}, auth);
@@ -27,4 +33,13 @@ export async function fetchUnread(sessionId: string) {
 
 export async function markRead(sessionId: string, readSeq: number) {
   await post<unknown>('/api/session/mark_read', { session_id: sessionId, read_seq: readSeq });
+}
+
+/** 增量同步：cursors = {session_id: 本地已读到的最大 msg_seq}，空对象表示首次 */
+export async function syncSessions(
+  cursors: Record<string, number>,
+  auth?: AuthOption,
+): Promise<RawSyncSession[]> {
+  const raw = await post<RawSyncResponse>('/api/sync', cursors, auth);
+  return raw.sessions ?? [];
 }

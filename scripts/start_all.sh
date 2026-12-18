@@ -5,8 +5,8 @@
 #   ./scripts/start_all.sh
 #
 # 可通过环境变量覆盖默认路径:
-#   KAFKA_HOME  Kafka 安装目录 (默认 ~/software/kafka_2.13-3.9.2)
-#   JAVA_HOME   JDK 17 安装目录 (默认自动探测 ~/software/jdk-17*)
+#   KAFKA_HOME  Kafka 安装目录 (默认自动探测 ~/software、/home/*/software 下的 kafka_2.13-*)
+#   JAVA_HOME   JDK 17 安装目录 (默认自动探测 ~/software、/home/*/software 下的 jdk-17*)
 #   BUILD_DIR   编译产物目录 (默认 build)
 #   CONF_DIR    配置目录 (默认 conf)；KAFKA_TOPIC 要创建的 topic (默认 push_to_comet)
 
@@ -22,7 +22,20 @@ BUILD_DIR="${BUILD_DIR:-$PROJECT_ROOT/build}"
 CONF_DIR="${CONF_DIR:-$PROJECT_ROOT/conf}"
 LOG_DIR="$PROJECT_ROOT/logs"
 
-KAFKA_HOME="${KAFKA_HOME:-$HOME/software/kafka_2.13-3.9.2}"
+# Kafka 路径优先级：KAFKA_HOME 环境变量 > $HOME/software > /home/*/software 自动探测。
+if [ -z "${KAFKA_HOME:-}" ]; then
+    for candidate in \
+        "$HOME/software/kafka_2.13-3.9.2" \
+        "/home/admin123/software/kafka_2.13-3.9.2" \
+        "$HOME"/software/kafka_2.13-* \
+        /home/*/software/kafka_2.13-*; do
+        if [ -d "$candidate" ] && [ -x "$candidate/bin/kafka-server-start.sh" ]; then
+            KAFKA_HOME="$candidate"
+            break
+        fi
+    done
+    KAFKA_HOME="${KAFKA_HOME:-$HOME/software/kafka_2.13-3.9.2}"
+fi
 WEB_DEMO_PORT=9001
 WEB_DIST="$PROJECT_ROOT/web/dist"
 KAFKA_TOPICS=(${KAFKA_TOPIC:-push_to_comet})
@@ -57,7 +70,7 @@ wait_for_port() {
 # 确保 Java 可用（Kafka 3.9 KRaft 可用 JDK 11+，本仓库默认 JDK 17）
 setup_java() {
     if [ -z "${JAVA_HOME:-}" ]; then
-        JAVA_HOME=$(ls -d "$HOME"/software/jdk-17* 2>/dev/null | head -1 || true)
+        JAVA_HOME=$(ls -d "$HOME"/software/jdk-17* /home/*/software/jdk-17* 2>/dev/null | head -1 || true)
     fi
     if [ -n "$JAVA_HOME" ] && [ -x "$JAVA_HOME/bin/java" ]; then
         export JAVA_HOME
@@ -106,7 +119,7 @@ start_kafka() {
         exit 1
     fi
 
-    local data_home="${KAFKA_DATA:-$HOME/software/kafka-data}"
+    local data_home="${KAFKA_DATA:-$(dirname "$KAFKA_HOME")/kafka-data}"
     mkdir -p "$data_home"
     if grep -qE '^log\.dirs=/tmp/' "$props"; then
         sed -i "s|^log.dirs=.*|log.dirs=$data_home|" "$props"

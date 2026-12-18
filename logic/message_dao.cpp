@@ -23,6 +23,38 @@ Message MessageFromRow(const std::vector<protocol::MySQLCell>& row) {
 
 }  // namespace
 
+void MessageDao::ListMessagesAfterBatch(
+    SeriesWork* cur,
+    const std::vector<std::pair<std::string, int64_t>>& queries, int limit,
+    ListDone cb) {
+    if (queries.empty()) {
+        if (cb) cb(true, {}, {});
+        return;
+    }
+    if (mysql_url_.empty()) {
+        if (cb) cb(false, {}, "mysql url not initialized");
+        return;
+    }
+    if (limit <= 0) limit = 20;
+    push_mysql_query(
+        cur, mysql_url_, sql::message::ListAfterBatch(queries, limit),
+        [cb = std::move(cb)](WFMySQLTask*, const MySQLQueryResult& r) {
+            if (!cb) return;
+            if (!r.success) {
+                cb(false, {},
+                   r.error_msg.empty() ? "list incremental messages failed"
+                                       : r.error_msg);
+                return;
+            }
+            std::vector<Message> msgs;
+            msgs.reserve(r.rows.size());
+            for (const auto& row : r.rows) {
+                msgs.push_back(MessageFromRow(row));
+            }
+            cb(true, std::move(msgs), {});
+        });
+}
+
 void MessageDao::ListMessages(SeriesWork* cur, const std::string& session_id,
                               int64_t anchor_seq, int limit, ListDone cb) {
     if (mysql_url_.empty()) {

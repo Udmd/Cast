@@ -149,6 +149,10 @@ Config LoadConfig(const std::string& path) {
         // ---- HTTP / 线程 / 日志 ----
         else if (key == "http_max_concurrency")
             cfg.http_max_concurrency = as_int(cfg.http_max_concurrency);
+        else if (key == "sync_max_messages")
+            cfg.sync_max_messages = as_int(cfg.sync_max_messages);
+        else if (key == "hot_window_max_messages")
+            cfg.hot_window_max_messages = as_int(cfg.hot_window_max_messages);
         else if (key == "poller_threads")
             cfg.poller_threads = as_int(cfg.poller_threads);
         else if (key == "handler_threads")

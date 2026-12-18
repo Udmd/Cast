@@ -98,6 +98,7 @@ int RunLogic(const Config& cfg) {
     ro.password = cfg.redis_password;
     ro.db = cfg.redis_db;
     ro.timeout_ms = cfg.redis_rw_timeout_ms;
+    ro.hot_max_messages = cfg.hot_window_max_messages;
     if (!redis.Init(ro)) {
         LOG_ERROR("Failed to init Redis");
         return 1;
@@ -118,9 +119,10 @@ int RunLogic(const Config& cfg) {
         return 1;
     }
 
-    HttpApiServer http(static_cast<uint16_t>(cfg.http_port),
-                       {&redis, &user_dao, &session_dao, &message_dao, &state_dao},
-                       cfg);
+    HttpApiServer http(
+        static_cast<uint16_t>(cfg.http_port),
+        {&redis, &user_dao, &session_dao, &message_dao, &state_dao, &producer},
+        cfg);
     InstallSignalHandler();
     if (!http.start()) {
         LOG_ERROR("Logic HTTP server failed to start on port {}", cfg.http_port);

@@ -14,9 +14,12 @@
 
 namespace zvcast {
 
-// Logic HTTP :9101。基础版 6 个接口 + /health：
+class KafkaProducer;
+
+// Logic HTTP :9101。基础版 6 个接口 + /api/sync + /health：
 //   register / login                                   http_handlers_auth.cpp
 //   session/list_single / history / mark_read / unread  http_handlers_message.cpp
+//   sync                                                http_handlers_sync.cpp
 //
 // 每个请求一个协程，挂在该请求的 series 上；series 跑完才回包。
 // 发消息只有 WS 一条上行，HTTP 不提供发送接口。
@@ -30,6 +33,7 @@ class HttpApiServer {
         SessionDao* sessions{nullptr};
         MessageDao* messages{nullptr};
         UserSessionStateDao* states{nullptr};
+        KafkaProducer* producer{nullptr};  // mark_read 推 read_sync 事件
     };
 
     HttpApiServer(uint16_t port, Deps deps, const Config& config);
@@ -48,6 +52,7 @@ class HttpApiServer {
     co::Task<void> handleHistory(RequestContextPtr ctx);
     co::Task<void> handleMarkRead(RequestContextPtr ctx);
     co::Task<void> handleUnread(RequestContextPtr ctx);
+    co::Task<void> handleSync(RequestContextPtr ctx);
 
     // 从 Authorization: Bearer <token> 取 token 查 Redis。失败已回 401，返回 0。
     co::Task<int64_t> Authenticate(RequestContextPtr ctx);
@@ -59,6 +64,7 @@ class HttpApiServer {
                               std::string name);
 
     Deps deps_;
+    int sync_max_messages_{100};  // /api/sync 每会话最多返回条数
     ::zvcast::net::HttpServerLite server_;  // workflow HTTP 监听
 };
 

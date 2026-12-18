@@ -27,6 +27,22 @@ std::string PayloadFor(const ChatMessage& msg) {
                : msg.content_json();
 }
 
+// 发送方自己其它连接收到的下行帧：在推送帧上补 "from_self":true。
+std::string SelfPayloadFor(const ChatMessage& msg) {
+    const std::string base = PayloadFor(msg);
+    if (!JsonRawHasKey(base, "from_self")) {
+        std::string spliced =
+            JsonTrySpliceObjectFields(base, "\"from_self\":true");
+        if (!spliced.empty()) return spliced;
+    }
+    JsonDoc d;
+    if (JsonParse(base, &d) && d.IsObject()) {
+        JsonPutBool(&d, "from_self", true);
+        return JsonDump(d);
+    }
+    return base;
+}
+
 int ResolveLoopCount(int configured) {
     if (configured > 0) return std::min(configured, 64);
     unsigned n = std::thread::hardware_concurrency();
@@ -189,7 +205,9 @@ void WsServer::SendText(ConnToken token, std::string payload) {
 // 任意线程：先按 loop_index 分组，每组 defer 一次，真正 send 在所属 loop。
 // 基础版不合并：每次调用各自 defer（按 loop 合批 + cork 是 v0.9 的性能项）。
 void WsServer::SendTextMany(const std::vector<ConnRef>& targets,
-                            std::shared_ptr<const std::string> payload) {
+                            std::shared_ptr<const std::string> payload,
+                            const std::string& exclude_conn_id,
+                            bool exclude_enabled) {
     const size_t n = loops_.size();
     if (targets.empty() || !payload || n == 0) return;
     std::vector<std::vector<ConnToken>> groups(n);
@@ -206,13 +224,16 @@ void WsServer::SendTextMany(const std::vector<ConnRef>& targets,
         LoopSlot* slot = loops_[i].get();
         auto* loop = slot->loop.load(std::memory_order_acquire);
         if (!loop) continue;
-        loop->defer([this, slot, tokens = std::move(groups[i]), payload]() {
+        loop->defer([this, slot, tokens = std::move(groups[i]), payload,
+                     exclude_conn_id, exclude_enabled]() {
             for (ConnToken token : tokens) {
                 // 已 Unregister / 错 loop / closed / ws==nullptr：跳过，绝不跨 loop 碰 ws*。
                 auto resolved = conn_table_.Resolve(token);
                 if (!resolved || resolved.loop_index != slot->index) continue;
                 auto ctx = std::static_pointer_cast<WsConnContext>(resolved.owner);
                 if (ctx->closed.load(std::memory_order_acquire) || !ctx->ws) continue;
+                // 只排除上行来源连接本身；它的同用户其它连接仍要收到自回显。
+                if (exclude_enabled && ctx->conn_id == exclude_conn_id) continue;
                 ctx->ws->send(*payload, uWS::OpCode::TEXT);
             }
         });
@@ -220,9 +241,54 @@ void WsServer::SendTextMany(const std::vector<ConnRef>& targets,
 }
 
 void WsServer::PushToUsers(const ChatMessage& msg,
+                           const std::vector<PushTarget>& targets,
+                           const std::string& src_comet_id,
+                           const std::string& src_conn_id) {
+    std::vector<int64_t> normal_users;
+    std::vector<int64_t> self_users;
+    for (const PushTarget& t : targets) {
+        if (t.user_id <= 0) continue;
+        auto& dst = t.from_self ? self_users : normal_users;
+        if (std::find(dst.begin(), dst.end(), t.user_id) == dst.end()) {
+            dst.push_back(t.user_id);
+        }
+    }
+    if (!normal_users.empty()) {
+        SendTextMany(registry_->ConnsForUsers(normal_users),
+                     std::make_shared<const std::string>(PayloadFor(msg)));
+    }
+    if (!self_users.empty()) {
+        // src_comet_id 跳过规则：只有来源 Comet 自己收到自回显时才需要按
+        // src_conn_id 排除发送连接；跨 Comet 时来源连接不在本机，无需排除。
+        const bool exclude_src =
+            !src_conn_id.empty() &&
+            (src_comet_id.empty() || src_comet_id == cfg_.comet_id);
+        SendTextMany(registry_->ConnsForUsers(self_users),
+                     std::make_shared<const std::string>(SelfPayloadFor(msg)),
+                     src_conn_id, exclude_src);
+    }
+}
+
+void WsServer::PushToUsers(const ChatMessage& msg,
                            const std::vector<int64_t>& user_ids) {
-    SendTextMany(registry_->ConnsForUsers(user_ids),
-                 std::make_shared<const std::string>(PayloadFor(msg)));
+    std::vector<PushTarget> targets;
+    targets.reserve(user_ids.size());
+    for (int64_t uid : user_ids) targets.push_back({uid, false});
+    PushToUsers(msg, targets, "", "");
+}
+
+void WsServer::PushReadSync(int64_t user_id, const std::string& session_id,
+                            int64_t read_seq, int64_t unread) {
+    if (user_id <= 0 || session_id.empty()) return;
+    const std::string frame =
+        JsonObj()
+            .Str("type", "read_sync")
+            .Str("session_id", session_id)
+            .I64("read_seq", read_seq)
+            .I64("unread", unread)
+            .Dump();
+    SendTextMany(registry_->ConnsForUsers({user_id}),
+                 std::make_shared<const std::string>(frame));
 }
 
 // 在所属 loop 上执行：只解析、start RPC，然后立刻返回。

@@ -353,6 +353,12 @@ class JsonVal {
         return out;
     }
 
+    // 只读遍历用：例如 json_object_for_each 遍历未知键的映射。
+    const json_value_t* RawPtr() const { return val_; }
+    static JsonVal CopyOf(const json_value_t* raw) {
+        return Adopt(json_detail::CopyRaw(raw));
+    }
+
     bool AssignParsed(const std::string& s) {
         json_value_t* parsed = json_value_parse(s.c_str());
         if (!parsed) return false;

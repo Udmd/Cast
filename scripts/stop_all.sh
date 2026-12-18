@@ -16,7 +16,20 @@ NC='\033[0m'
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCHEMA_FILE="$PROJECT_ROOT/sql/schema.sql"
 REDIS_RDB_FILE="$PROJECT_ROOT/logs/dump.rdb"
-KAFKA_HOME="${KAFKA_HOME:-$HOME/software/kafka_2.13-3.9.2}"
+# Kafka 路径优先级：KAFKA_HOME 环境变量 > $HOME/software > /home/*/software 自动探测。
+if [ -z "${KAFKA_HOME:-}" ]; then
+    for candidate in \
+        "$HOME/software/kafka_2.13-3.9.2" \
+        "/home/admin123/software/kafka_2.13-3.9.2" \
+        "$HOME"/software/kafka_2.13-* \
+        /home/*/software/kafka_2.13-*; do
+        if [ -d "$candidate" ] && [ -x "$candidate/bin/kafka-server-start.sh" ]; then
+            KAFKA_HOME="$candidate"
+            break
+        fi
+    done
+    KAFKA_HOME="${KAFKA_HOME:-$HOME/software/kafka_2.13-3.9.2}"
+fi
 MYSQL_HOST="${MYSQL_HOST:-localhost}"
 MYSQL_PORT="${MYSQL_PORT:-3306}"
 MYSQL_USER="${MYSQL_USER:-root}"
@@ -69,7 +82,7 @@ stop_process() {
 
 setup_java() {
     if [ -z "${JAVA_HOME:-}" ]; then
-        JAVA_HOME=$(ls -d "$HOME"/software/jdk-17* 2>/dev/null | head -1 || true)
+        JAVA_HOME=$(ls -d "$HOME"/software/jdk-17* /home/*/software/jdk-17* 2>/dev/null | head -1 || true)
     fi
     if [ -n "$JAVA_HOME" ] && [ -x "$JAVA_HOME/bin/java" ]; then
         export JAVA_HOME

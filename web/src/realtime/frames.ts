@@ -35,6 +35,16 @@ export interface PushFrame {
   toUserId?: number;
   time: number;
   text: string;
+  /** 发送方自己的其它连接收到的回显帧带 from_self=true */
+  fromSelf?: boolean;
+}
+
+/** 本人其它端已读游标变化 */
+export interface ReadSyncFrame {
+  type: 'read_sync';
+  sessionId: string;
+  readSeq?: number;
+  unread?: number;
 }
 
 export interface UnknownFrame {
@@ -42,7 +52,7 @@ export interface UnknownFrame {
   raw: string;
 }
 
-export type DownFrame = AckFrame | ErrorFrame | PushFrame | UnknownFrame;
+export type DownFrame = AckFrame | ErrorFrame | PushFrame | ReadSyncFrame | UnknownFrame;
 
 /** 推送 → 时间线消息（与本端待确认消息同 key，收到回推即完成合并） */
 export function messageFromPush(frame: PushFrame): ChatMessage {
@@ -56,6 +66,7 @@ export function messageFromPush(frame: PushFrame): ChatMessage {
     text: frame.text,
     time: frame.time,
     status: 'sent',
+    ...(frame.fromSelf ? { fromSelf: true } : {}),
   };
 }
 
@@ -66,6 +77,11 @@ function str(value: unknown) {
 function num(value: unknown) {
   const parsed = typeof value === 'string' ? Number(value) : value;
   return typeof parsed === 'number' && Number.isFinite(parsed) && parsed !== 0 ? parsed : undefined;
+}
+
+function nonNegative(value: unknown) {
+  const parsed = typeof value === 'string' ? Number(value) : value;
+  return typeof parsed === 'number' && Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
 export function parseFrame(raw: string): DownFrame {
@@ -89,6 +105,16 @@ export function parseFrame(raw: string): DownFrame {
       };
     case 'single_chat':
       return parsePush(data, raw);
+    case 'read_sync': {
+      const sessionId = str(data.session_id);
+      if (!sessionId) return { type: 'unknown', raw };
+      return {
+        type: 'read_sync',
+        sessionId,
+        readSeq: nonNegative(data.read_seq),
+        unread: nonNegative(data.unread),
+      };
+    }
     default:
       return { type: 'unknown', raw };
   }
@@ -114,5 +140,6 @@ function parsePush(data: Record<string, unknown>, raw: string): DownFrame {
     toUserId,
     time: num(data.create_time) ?? num(data.timestamp_ms) ?? Date.now(),
     text: extractText(data.content),
+    ...(data.from_self === true ? { fromSelf: true } : {}),
   };
 }

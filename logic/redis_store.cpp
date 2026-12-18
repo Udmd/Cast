@@ -42,6 +42,107 @@ std::string MakeRedisUrl(const std::string& host, int port,
 std::string TokenKey(const std::string& token) { return "token:" + token; }
 std::string RouteKey(int64_t uid) { return fmt::format("route:{}", uid); }
 std::string SeqKey(const std::string& sid) { return "session:" + sid + ":seq"; }
+std::string HotKey(const std::string& sid) { return "hotmsg:" + sid; }
+std::string HotUserKey(int64_t uid) { return fmt::format("hot:user:{}", uid); }
+std::string ReadCacheKey(int64_t uid) { return fmt::format("read:{}", uid); }
+
+constexpr int64_t kHotMaxSessions = 2048;
+
+// 热窗口写：KEYS[1]=hotmsg:<sid>, KEYS[2]/[3]=hot:user:<uid1>/<uid2>
+// ARGV: 1=msg_seq, 2=消息 JSON, 3=hot_max, 4=now_ms, 5=session_id, 6=user_max
+// 单 key 字符串里按 seq 升序存 "seq\tjson" 行，读侧用一次 MGET 批量取。
+constexpr const char* kHotAddScript = R"lua(
+local key = KEYS[1]
+local seq = tonumber(ARGV[1])
+local msg = ARGV[2]
+local maxn = tonumber(ARGV[3])
+local raw = redis.call('GET', key)
+local lines = {}
+if raw and #raw > 0 then
+  local pos = 1
+  local n = #raw
+  while pos <= n do
+    local nl = string.find(raw, '\n', pos, true)
+    if nl then
+      lines[#lines + 1] = string.sub(raw, pos, nl - 1)
+      pos = nl + 1
+    else
+      lines[#lines + 1] = string.sub(raw, pos)
+      break
+    end
+  end
+end
+local rec = tostring(seq) .. '\t' .. msg
+local insert_at = #lines + 1
+for i = #lines, 1, -1 do
+  local s = tonumber(string.match(lines[i], '^(%d+)\t'))
+  if s == seq then
+    insert_at = 0
+    break
+  end
+  if s and s < seq then
+    break
+  end
+  insert_at = i
+end
+if insert_at ~= 0 then
+  table.insert(lines, insert_at, rec)
+end
+if maxn > 0 and #lines > maxn then
+  local trimmed = {}
+  local first = #lines - maxn + 1
+  for i = first, #lines do
+    trimmed[#trimmed + 1] = lines[i]
+  end
+  lines = trimmed
+end
+redis.call('SET', key, table.concat(lines, '\n'))
+local now = ARGV[4]
+local sid = ARGV[5]
+local umax = tonumber(ARGV[6])
+if KEYS[2] ~= '' then
+  redis.call('ZADD', KEYS[2], now, sid)
+  redis.call('ZREMRANGEBYRANK', KEYS[2], 0, -(umax + 1))
+end
+if KEYS[3] ~= '' and KEYS[3] ~= KEYS[2] then
+  redis.call('ZADD', KEYS[3], now, sid)
+  redis.call('ZREMRANGEBYRANK', KEYS[3], 0, -(umax + 1))
+end
+return #lines
+)lua";
+
+struct HotRecord {
+    int64_t seq{0};
+    std::string json;
+};
+
+std::vector<HotRecord> ParseHotRecords(const std::string& raw) {
+    std::vector<HotRecord> out;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        const size_t nl = raw.find('\n', pos);
+        const size_t line_end = (nl == std::string::npos) ? raw.size() : nl;
+        const size_t tab = raw.find('\t', pos);
+        if (tab != std::string::npos && tab < line_end) {
+            int64_t seq = 0;
+            bool ok = tab > pos;
+            for (size_t i = pos; i < tab; ++i) {
+                const char c = raw[i];
+                if (c < '0' || c > '9') {
+                    ok = false;
+                    break;
+                }
+                seq = seq * 10 + (c - '0');
+            }
+            if (ok && seq > 0) {
+                out.push_back({seq, raw.substr(tab + 1, line_end - tab - 1)});
+            }
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    return out;
+}
 
 int64_t ReplyInt(const RedisReply& reply) {
     if (reply.is_integer()) return reply.integer();
@@ -60,6 +161,7 @@ bool RedisStore::Init(const Options& opt) {
     InitWorkflowRuntime();
     url_ = MakeRedisUrl(opt.host, opt.port, opt.password, opt.db);
     timeout_ms_ = opt.timeout_ms > 0 ? opt.timeout_ms : 2000;
+    hot_max_messages_ = opt.hot_max_messages > 0 ? opt.hot_max_messages : 500;
 
     // 启动期唯一允许的同步等待：PING 通了才算就绪。
     WFFacilities::WaitGroup wg(1);
@@ -201,6 +303,170 @@ co::Task<int64_t> RedisStore::IncrSessionSeq(SeriesWork* cur,
     const CmdResult r = co_await Exec(cur, &cmd);
     if (!r.ok || !r.reply.is_integer()) co_return 0;
     co_return r.reply.integer();
+}
+
+co::Task<bool> RedisStore::AddHotMessage(SeriesWork* cur, std::string session_id,
+                                         int64_t msg_seq,
+                                         std::string message_json,
+                                         int64_t sender_id, int64_t peer_id,
+                                         int64_t now_ms) {
+    if (session_id.empty() || msg_seq <= 0) co_return false;
+    const std::string key = HotKey(session_id);
+    const int64_t uid1 = sender_id > 0 ? sender_id : peer_id;
+    const int64_t uid2 = peer_id > 0 ? peer_id : uid1;
+    const std::string ukey1 = uid1 > 0 ? HotUserKey(uid1) : std::string();
+    const std::string ukey2 = uid2 > 0 ? HotUserKey(uid2) : std::string();
+    const Cmd cmd{"EVAL",
+                  {kHotAddScript,
+                   "3",
+                   key,
+                   ukey1,
+                   ukey2,
+                   std::to_string(msg_seq),
+                   std::move(message_json),
+                   std::to_string(hot_max_messages_),
+                   std::to_string(now_ms),
+                   session_id,
+                   std::to_string(kHotMaxSessions)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok) LOG_WARN("hot add failed session={} seq={}", session_id, msg_seq);
+    co_return r.ok;
+}
+
+co::Task<std::optional<std::vector<std::string>>> RedisStore::GetHotSessions(
+    SeriesWork* cur, int64_t user_id) {
+    if (user_id <= 0) co_return std::vector<std::string>{};
+    const Cmd cmd{"ZREVRANGE", {HotUserKey(user_id), "0", "-1"}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
+    std::vector<std::string> sessions;
+    sessions.reserve(r.reply.size());
+    for (size_t i = 0; i < r.reply.size(); ++i) {
+        if (!r.reply[i].is_string()) continue;
+        std::string sid = r.reply[i].data().s;
+        if (!sid.empty()) sessions.push_back(std::move(sid));
+    }
+    co_return sessions;
+}
+
+co::Task<std::optional<std::map<std::string, RedisStore::HotBatchEntry>>>
+RedisStore::GetHotBatch(SeriesWork* cur, std::vector<HotQuery> queries,
+                        int limit) {
+    if (queries.empty()) co_return std::map<std::string, HotBatchEntry>{};
+    if (limit <= 0) limit = 1;
+    std::vector<std::string> params;
+    params.reserve(queries.size() + 1);
+    for (const auto& q : queries) params.push_back(HotKey(q.session_id));
+    const Cmd cmd{"MGET", std::move(params)};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
+
+    std::map<std::string, HotBatchEntry> out;
+    for (size_t i = 0; i < queries.size(); ++i) {
+        HotBatchEntry entry;
+        if (i < r.reply.size() && r.reply[i].is_string()) {
+            const std::vector<HotRecord> records =
+                ParseHotRecords(r.reply[i].data().s);
+            if (!records.empty()) {
+                entry.max_seq = records.back().seq;
+                const int64_t cursor = queries[i].cursor;
+                for (auto it = records.rbegin();
+                     it != records.rend() &&
+                     static_cast<int>(entry.messages.size()) < limit;
+                     ++it) {
+                    if (it->seq <= cursor) break;
+                    entry.messages.push_back({it->seq, it->json});
+                }
+            }
+        }
+        out.emplace(queries[i].session_id, std::move(entry));
+    }
+    co_return out;
+}
+
+co::Task<std::optional<RedisStore::HotRange>> RedisStore::GetHotRangeDesc(
+    SeriesWork* cur, std::string session_id, int64_t anchor_seq, int limit) {
+    if (limit <= 0) limit = 1;
+    const Cmd cmd{"GET", {HotKey(session_id)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok) co_return std::nullopt;
+    HotRange out;
+    if (!r.reply.is_string()) co_return out;
+    const std::vector<HotRecord> records = ParseHotRecords(r.reply.data().s);
+    if (!records.empty()) out.max_seq = records.back().seq;
+    for (auto it = records.rbegin();
+         it != records.rend() &&
+         static_cast<int>(out.messages.size()) < limit;
+         ++it) {
+        if (anchor_seq > 0 && it->seq >= anchor_seq) continue;
+        out.messages.push_back({it->seq, it->json});
+    }
+    co_return out;
+}
+
+co::Task<int64_t> RedisStore::GetHotLatest(SeriesWork* cur,
+                                           std::string session_id) {
+    const Cmd cmd{"GET", {HotKey(session_id)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_string()) co_return 0;
+    const std::vector<HotRecord> records = ParseHotRecords(r.reply.data().s);
+    co_return records.empty() ? 0 : records.back().seq;
+}
+
+co::Task<std::optional<std::unordered_map<std::string, int64_t>>>
+RedisStore::GetReadCache(SeriesWork* cur, int64_t user_id) {
+    if (user_id <= 0) co_return std::unordered_map<std::string, int64_t>{};
+    const Cmd cmd{"HGETALL", {ReadCacheKey(user_id)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
+    bool loaded = false;
+    std::unordered_map<std::string, int64_t> out;
+    for (size_t i = 0; i + 1 < r.reply.size(); i += 2) {
+        if (!r.reply[i].is_string() || !r.reply[i + 1].is_string()) continue;
+        const std::string field = r.reply[i].data().s;
+        if (field == "_loaded") {
+            loaded = true;
+            continue;
+        }
+        int64_t seq = 0;
+        try {
+            seq = std::stoll(r.reply[i + 1].data().s);
+        } catch (...) {
+            seq = 0;
+        }
+        if (seq > 0) out[field] = seq;
+    }
+    if (!loaded) co_return std::nullopt;
+    co_return out;
+}
+
+co::Task<bool> RedisStore::SaveReadCache(
+    SeriesWork* cur, int64_t user_id,
+    const std::unordered_map<std::string, int64_t>& read_seqs) {
+    if (user_id <= 0) co_return false;
+    std::vector<std::string> params;
+    params.reserve(read_seqs.size() * 2 + 4);
+    params.push_back(ReadCacheKey(user_id));
+    for (const auto& [sid, seq] : read_seqs) {
+        params.push_back(sid);
+        params.push_back(std::to_string(seq));
+    }
+    params.push_back("_loaded");
+    params.push_back("1");
+    const Cmd cmd{"HSET", std::move(params)};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    co_return r.ok;
+}
+
+co::Task<bool> RedisStore::SetReadCache(SeriesWork* cur, int64_t user_id,
+                                        std::string session_id,
+                                        int64_t read_seq) {
+    if (user_id <= 0 || session_id.empty()) co_return false;
+    const Cmd cmd{"HSET",
+                  {ReadCacheKey(user_id), std::move(session_id),
+                   std::to_string(read_seq)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    co_return r.ok;
 }
 
 }  // namespace zvcast

@@ -94,8 +94,24 @@ service LogicService {
 
 // ========== Kafka 载荷 / CometService（Job → Comet :9205）==========
 
+// 推送记录类型。老记录没有 kind（0），按普通消息处理。
+enum PushKind {
+  PUSH_KIND_UNSPECIFIED = 0;
+  PUSH_KIND_MESSAGE = 1;    // 单聊消息（ChatMessage）
+  PUSH_KIND_READ_SYNC = 2;  // 已读游标同步，推给本人全部连接
+}
+
 message FanoutTarget {
   int64 user_id = 1;           // 该 Comet 上要推的用户
+  bool from_self = 2;          // 发送方自己的其它连接：下行帧带 from_self=true
+}
+
+// mark_read 产生的已读同步事件，经 Kafka / Job Push 推到本人连接的 Comet。
+message ReadSyncPayload {
+  int64 user_id = 1;
+  string session_id = 2;
+  int64 read_seq = 3;
+  int64 unread = 4;
 }
 
 // Kafka value（key = session_id）。Push 组和 Persist 组读同一条记录：
@@ -108,6 +124,10 @@ message PushToCometRequest {
   Scene scene = 4;
   int64 to_user_id = 5;
   reserved 6, 7, 8, 9;
+  PushKind kind = 10;            // 0 / 1 = 消息，2 = read_sync
+  ReadSyncPayload read_sync = 11;
+  string src_comet_id = 12;      // 上行来源 Comet；同 Comet 自回显时用来判断是否跳过源连接
+  string src_conn_id = 13;       // 上行来源连接；发送方自己其它连接不包含它
 }
 
 message PushToCometReply {

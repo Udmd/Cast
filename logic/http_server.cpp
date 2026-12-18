@@ -75,6 +75,31 @@ void finish_json(const RequestContextPtr& ctx, int code,
                 CorsHeaders());
 }
 
+void finish_json_val(const RequestContextPtr& ctx, int code,
+                     const std::string& message, JsonVal data, int http_code) {
+    JsonObj body;
+    body.I64("code", code).Str("message", message);
+    JsonPutVal(&body.Raw(), "data", std::move(data));
+    finish_http(ctx, http_code, "application/json; charset=utf-8", body.Dump(),
+                CorsHeaders());
+}
+
+void finish_json_raw(const RequestContextPtr& ctx, int code,
+                     const std::string& message, const std::string& data_raw,
+                     int http_code) {
+    std::string body;
+    body.reserve(data_raw.size() + message.size() + 48);
+    body += "{\"code\":";
+    body += std::to_string(code);
+    body += ",\"message\":\"";
+    body += JsonEscape(message);
+    body += "\",\"data\":";
+    body += data_raw.empty() ? "{}" : data_raw;
+    body += "}";
+    finish_http(ctx, http_code, "application/json; charset=utf-8",
+                std::move(body), CorsHeaders());
+}
+
 void finish_error(const RequestContextPtr& ctx, int code,
                   const std::string& message) {
     // 业务码直接当 HTTP 状态码用（400/401/403/404/405/409/500）。
@@ -87,7 +112,9 @@ using detail::finish_error;
 using detail::finish_json;
 
 HttpApiServer::HttpApiServer(uint16_t port, Deps deps, const Config& config)
-    : deps_(deps), server_(port, "logic_http_server") {
+    : deps_(deps),
+      sync_max_messages_(config.sync_max_messages > 0 ? config.sync_max_messages : 100),
+      server_(port, "logic_http_server") {
     detail::g_cors_allow_origin = config.cors_allow_origin;
     server_.setMaxConcurrency(config.http_max_concurrency);
     server_.setHttpCallback([this](const RequestContextPtr& c) { onRequest(c); });
@@ -114,6 +141,7 @@ void HttpApiServer::onRequest(const RequestContextPtr& ctx) {
         {"/api/session/history", &HttpApiServer::handleHistory},
         {"/api/session/mark_read", &HttpApiServer::handleMarkRead},
         {"/api/session/unread", &HttpApiServer::handleUnread},
+        {"/api/sync", &HttpApiServer::handleSync},
     };
     const auto it = kRoutes.find(ctx->path);
     if (it == kRoutes.end()) {

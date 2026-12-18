@@ -58,28 +58,86 @@ co::Task<void> PushHandler::HandleBatch(SeriesWork* series,
 
 co::Task<void> PushHandler::PushOne(SeriesWork* series,
                                     const PushToCometRequest* record) {
+    // mark_read 产生的 read_sync：推给本人全部连接（每台 Comet 一条 RPC）。
+    if (record->kind() == PUSH_KIND_READ_SYNC) {
+        std::vector<int64_t> uids;
+        if (record->read_sync().user_id() > 0) {
+            uids.push_back(record->read_sync().user_id());
+        }
+        for (const auto& t : record->targets()) {
+            if (t.user_id() > 0 &&
+                std::find(uids.begin(), uids.end(), t.user_id()) == uids.end()) {
+                uids.push_back(t.user_id());
+            }
+        }
+        for (int64_t uid : uids) {
+            auto comets = co_await redis_.GetUserRoutes(series, uid);
+            if (!comets) {
+                LOG_ERROR("[Push] read route failed uid={} read_sync sid={}", uid,
+                          record->read_sync().session_id());
+                continue;
+            }
+            for (const auto& comet_id : *comets) {
+                PushToCometRequest req;
+                req.set_comet_id(comet_id);
+                req.set_kind(PUSH_KIND_READ_SYNC);
+                *req.mutable_read_sync() = record->read_sync();
+                req.add_targets()->set_user_id(uid);
+                const bool ok = co_await SendWithRetry(series, comet_id, &req);
+                if (!ok) {
+                    LOG_ERROR("[Push] drop read_sync comet={} uid={} sid={}",
+                              comet_id, uid, record->read_sync().session_id());
+                }
+            }
+        }
+        co_return;
+    }
+
+    // 普通消息：按 Comet 聚合 targets。同一 Comet 上的对端 + 发送方其它连接只发
+    // 一条 RPC；GetUserRoutes 已把同一用户多条连接所在 Comet 去重。
+    struct TargetSpec {
+        int64_t uid;
+        bool from_self;
+    };
+    std::map<std::string, std::vector<TargetSpec>> by_comet;
     for (const auto& target : record->targets()) {
         const int64_t uid = target.user_id();
+        if (uid <= 0) continue;
         auto comets = co_await redis_.GetUserRoutes(series, uid);
         if (!comets) {
             LOG_ERROR("[Push] read route failed uid={} msg={}", uid,
                       record->message().msg_id());
             continue;
         }
-        // 每台 Comet 一条 RPC，只带这一个用户。
+        for (const auto& comet_id : *comets) {
+            auto& specs = by_comet[comet_id];
+            const bool exists = std::any_of(
+                specs.begin(), specs.end(), [&](const TargetSpec& s) {
+                    return s.uid == uid && s.from_self == target.from_self();
+                });
+            if (!exists) specs.push_back({uid, target.from_self()});
+        }
+    }
+
+    for (const auto& [comet_id, specs] : by_comet) {
         PushToCometRequest req;
         *req.mutable_message() = record->message();
-        req.add_targets()->set_user_id(uid);
         req.set_scene(record->scene());
         req.set_to_user_id(record->to_user_id());
-        for (const auto& comet_id : *comets) {
-            req.set_comet_id(comet_id);
-            const bool ok = co_await SendWithRetry(series, comet_id, &req);
-            if (!ok) {
-                // 典型场景：Comet 被 kill -9，route 残留指向它（缺口 G5）。
-                LOG_ERROR("[Push] drop push comet={} uid={} msg={}", comet_id, uid,
-                          record->message().msg_id());
-            }
+        req.set_kind(record->kind());
+        req.set_src_comet_id(record->src_comet_id());
+        req.set_src_conn_id(record->src_conn_id());
+        req.set_comet_id(comet_id);
+        for (const auto& spec : specs) {
+            auto* t = req.add_targets();
+            t->set_user_id(spec.uid);
+            t->set_from_self(spec.from_self);
+        }
+        const bool ok = co_await SendWithRetry(series, comet_id, &req);
+        if (!ok) {
+            // 典型场景：Comet 被 kill -9，route 残留指向它（缺口 G5）。
+            LOG_ERROR("[Push] drop push comet={} msg={} targets={}", comet_id,
+                      record->message().msg_id(), specs.size());
         }
     }
 }

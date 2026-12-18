@@ -29,6 +29,19 @@ export interface RawHistoryMessage {
   content: unknown;
 }
 
+export interface RawSyncSession {
+  session_id: string;
+  latest_seq: number;
+  read_seq: number;
+  unread: number;
+  has_more?: boolean;
+  messages?: RawHistoryMessage[];
+}
+
+export interface RawSyncResponse {
+  sessions?: RawSyncSession[];
+}
+
 /* ---------- 领域模型（camelCase） ---------- */
 
 export interface Session {

@@ -3,6 +3,7 @@ import {
   extractText,
   maxSeq,
   mergeTimeline,
+  upsertItem,
   messageFromHistory,
   singleSessionId,
   splitMsgId,
@@ -89,5 +90,12 @@ describe('mergeTimeline', () => {
 
   it('computes the read cursor from confirmed messages only', () => {
     expect(maxSeq([chat({ seq: 4 }), chat({ seq: 9 }), chat({ status: 'sending' })])).toBe(9);
+  });
+
+  it('dedupes timeline and upsert by (session_id, msg_seq)', () => {
+    const a = chat({ key: 'm:a-2', msgId: 'a-2', seq: 2 });
+    const b = chat({ key: 'c:1:cid', clientMsgId: 'cid', msgId: 'a-2', seq: 2 });
+    expect(upsertItem([a], b)).toHaveLength(1);
+    expect(mergeTimeline([a], [b])).toHaveLength(1);
   });
 });

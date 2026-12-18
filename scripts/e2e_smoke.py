@@ -163,7 +163,47 @@ def run(args: argparse.Namespace) -> int:
     )
     check.ok("history of others -> 403", st == 403, st)
 
-    for ws in (wa, wb, wb2):
+    # ---- 多端在线：from_self 回显 / read_sync / /api/sync ----
+    wa2 = Ws(args.comet_host, args.comet_port, alice["token"])
+    time.sleep(0.4)
+    cid2 = f"e2e-dev-{int(time.time() * 1000)}"
+    send_text_msg(wa, bob["user_id"], "e2e-device-echo", cid2)
+    msgs, err = wa.recv_until(lambda o: isinstance(o, dict) and o.get("type") in ("ack", "error"))
+    ack2 = next((o for o in msgs if is_type("ack")(o)), None)
+    mid2 = (ack2 or {}).get("msg_id", "")
+    seq2 = int(mid2.rsplit("-", 1)[-1]) if mid2 else 0
+    msgs, err = wa2.recv_until(
+        lambda o: isinstance(o, dict) and o.get("type") == "single_chat" and o.get("msg_id") == mid2
+    )
+    echo = next((o for o in msgs if isinstance(o, dict) and o.get("msg_id") == mid2), {})
+    check.ok("other alice connection receives from_self=true", err is None and echo.get("from_self") is True, (err, msgs))
+
+    st, _ = http.post(
+        "/api/session/mark_read", {"session_id": sid, "read_seq": seq2},
+        headers=bearer(alice["token"]),
+    )
+    msgs, err = wa2.recv_until(is_type("read_sync"), timeout=3)
+    rs = next((o for o in msgs if is_type("read_sync")(o) and o.get("session_id") == sid), None)
+    check.ok(
+        "other alice connection receives read_sync",
+        st == 200 and err is None and rs is not None and rs.get("read_seq") == seq2 and rs.get("unread") == 0,
+        (err, msgs),
+    )
+
+    st, sync = http.post("/api/sync", {}, headers=bearer(bob["token"]))
+    sync_sessions = (((sync or {}).get("data") or {}).get("sessions") or []) if isinstance(sync, dict) else []
+    sync_entry = next((x for x in sync_sessions if x.get("session_id") == sid), {})
+    sync_msgs = sync_entry.get("messages") or []
+    check.ok(
+        "/api/sync returns session with ordered unique messages",
+        st == 200
+        and sync_entry.get("latest_seq", 0) >= seq2
+        and any(m.get("msg_seq") == seq2 for m in sync_msgs)
+        and all(sync_msgs[i]["msg_seq"] > sync_msgs[i - 1]["msg_seq"] for i in range(1, len(sync_msgs))),
+        {k: sync_entry.get(k) for k in ("latest_seq", "read_seq", "unread", "has_more")},
+    )
+
+    for ws in (wa, wb, wb2, wa2):
         ws.close()
     return check.summary()
 

@@ -16,6 +16,13 @@ struct WsConnContext;
 class LogicClient;
 class ChatMessage;
 
+// 一次下行的目标用户。from_self=true 表示发给发送方自己的其它连接：
+// 下行帧补 from_self=true，并排除上行来源连接 src_conn_id。
+struct PushTarget {
+    int64_t user_id{0};
+    bool from_self{false};
+};
+
 // 多 loop WebSocket 接入。四条不变量（docs/2.0），基础版也不能简化：
 //   1. 连接一生属于一条 loop：upgrade 时钉死 loop_index，之后不变。
 //   2. 异步路径只拿不复用的 ConnToken，用 ConnTable::Resolve 找连接，绝不存 ws*。
@@ -30,7 +37,14 @@ class WsServer {
     void Stop();
 
     // 任意线程可调（Job → Comet RPC 线程）。按 loop 分组后逐条 defer。
+    void PushToUsers(const ChatMessage& msg, const std::vector<PushTarget>& targets,
+                     const std::string& src_comet_id,
+                     const std::string& src_conn_id);
     void PushToUsers(const ChatMessage& msg, const std::vector<int64_t>& user_ids);
+
+    // read_sync 帧推给用户在本机的全部连接。
+    void PushReadSync(int64_t user_id, const std::string& session_id,
+                      int64_t read_seq, int64_t unread);
 
    private:
     struct LoopSlot;
@@ -43,7 +57,9 @@ class WsServer {
                     const std::string& payload);
     void SendText(ConnToken token, std::string payload);
     void SendTextMany(const std::vector<ConnRef>& targets,
-                      std::shared_ptr<const std::string> payload);
+                      std::shared_ptr<const std::string> payload,
+                      const std::string& exclude_conn_id = {},
+                      bool exclude_enabled = false);
 
     Config cfg_;                           // comet.conf 快照，Start 时拷入
     LogicClient* logic_{nullptr};          // Comet → Logic；禁止在 loop 上同步等

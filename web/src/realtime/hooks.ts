@@ -63,6 +63,12 @@ export function useConversation(sessionId: string) {
     [history.data, live],
   );
 
+  // 历史页加载/翻页后也推进本地游标，重连 /api/sync 从已知最大 seq 继续。
+  useEffect(() => {
+    const seq = maxSeq(items);
+    if (seq > 0) useChatStore.getState().advanceCursor(sessionId, seq);
+  }, [items, sessionId]);
+
   return {
     items,
     isLoading: history.isPending,

@@ -266,6 +266,8 @@ void PersistHandler::HandleBatch(const std::vector<std::string>& values,
             LOG_ERROR("[Persist] bad PushToCometRequest, skipped");
             continue;
         }
+        // read_sync 等控制事件不落盘，只有消息记录写 MySQL。
+        if (req.kind() == PUSH_KIND_READ_SYNC) continue;
         reqs.push_back(std::move(req));
     }
     if (reqs.empty()) {

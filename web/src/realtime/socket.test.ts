@@ -155,6 +155,24 @@ describe('CometSocket', () => {
     expect(socket.state).toMatchObject({ status: 'open', attempt: 0 });
   });
 
+  it('waits for onConnected before reporting open and buffers frames meanwhile', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { socket, states, onFrame } = setup({ onConnected: () => gate });
+    socket.start();
+    last().open();
+    expect(socket.state.status).toBe('connecting');
+    last().receive({ type: 'single_chat', from_user_id: 1, to_user_id: 2, msg_id: 'single:1:2-1' });
+    expect(onFrame).not.toHaveBeenCalled();
+    release();
+    await flush();
+    expect(socket.state.status).toBe('open');
+    expect(onFrame).toHaveBeenCalledTimes(1);
+    expect(states.at(-1)?.status).toBe('open');
+  });
+
   it('stops and reports unauthorized when the handshake fails with an invalid token', async () => {
     const { socket, onUnauthorized } = setup({ verifyToken: async () => false });
     socket.start();

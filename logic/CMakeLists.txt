@@ -22,6 +22,7 @@ add_executable(logic_server
   http_server.cpp
   http_handlers_auth.cpp
   http_handlers_message.cpp
+  http_handlers_sync.cpp
   user_dao.cpp
   session_dao.cpp
   message_dao.cpp

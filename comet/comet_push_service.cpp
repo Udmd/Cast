@@ -17,10 +17,25 @@ class CometPushService::Impl : public CometService::Service {
     // RPC 线程里只做入队：WsServer 按 loop 分组后 defer，真正 send 在所属 loop。
     void PushToComet(PushToCometRequest* request, PushToCometReply* response,
                      srpc::RPCContext* /*ctx*/) override {
-        std::vector<int64_t> users;
-        users.reserve(request->targets_size());
-        for (const auto& t : request->targets()) users.push_back(t.user_id());
-        if (!users.empty()) ws_->PushToUsers(request->message(), users);
+        if (request->kind() == PUSH_KIND_READ_SYNC) {
+            const auto& rs = request->read_sync();
+            int64_t uid = rs.user_id();
+            if (uid <= 0 && request->targets_size() > 0) {
+                uid = request->targets(0).user_id();
+            }
+            ws_->PushReadSync(uid, rs.session_id(), rs.read_seq(), rs.unread());
+        } else {
+            std::vector<PushTarget> targets;
+            targets.reserve(request->targets_size());
+            for (const auto& t : request->targets()) {
+                targets.push_back({t.user_id(), t.from_self()});
+            }
+            if (!targets.empty()) {
+                ws_->PushToUsers(request->message(), targets,
+                                 request->src_comet_id(),
+                                 request->src_conn_id());
+            }
+        }
         response->mutable_error()->set_code(0);
         response->mutable_error()->set_message("ok");
     }

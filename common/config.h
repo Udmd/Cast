@@ -50,6 +50,12 @@ struct Config {
     // ---- HTTP ----
     int http_max_concurrency{512};
 
+    // ---- /api/sync ----
+    // 单个会话一次最多返回的增量条数；超出时 has_more=true，客户端再走 history 翻页。
+    int sync_max_messages{100};
+    // Redis 热窗口每个会话保留的消息条数（读路径 hot ∪ MySQL 合并）。
+    int hot_window_max_messages{500};
+
     // ---- workflow 全局线程 ----
     int poller_threads{4};    // 网络轮询
     int handler_threads{64};  // 业务回调

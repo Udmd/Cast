@@ -5,7 +5,7 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { useNavigate } from 'react-router-dom';
 import { notifyUnauthorized } from '../api/client';
 import { ApiError, isUnauthorized, translateServerMessage } from '../api/errors';
-import { listSingleSessions } from '../api/sessions';
+import { listSingleSessions, syncSessions } from '../api/sessions';
 import type { SingleSession } from '../api/types';
 import { queryKeys } from '../app/query-client';
 import { COMET_WS_URL } from '../config';
@@ -13,6 +13,7 @@ import { userChatPath } from '../features/chat/paths';
 import { useSession } from '../stores/auth-store';
 import { useChatStore } from '../stores/chat-store';
 import { messageFromPush, type DownFrame } from './frames';
+import { messageFromHistory } from './messages';
 import { CometSocket } from './socket';
 
 const RealtimeContext = createContext<CometSocket | null>(null);
@@ -52,7 +53,11 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
           .getQueryData<SingleSession[]>(queryKeys.singleSessions)
           ?.some((item) => item.sessionId === frame.sessionId);
         if (!known) void queryClient.invalidateQueries({ queryKey: queryKeys.singleSessions });
-        if (frame.sessionId !== activeSessionId && frame.fromUserId !== session.userId) {
+        if (
+          !frame.fromSelf &&
+          frame.sessionId !== activeSessionId &&
+          frame.fromUserId !== session.userId
+        ) {
           void queryClient.invalidateQueries({ queryKey: queryKeys.unread(frame.sessionId) });
           notification.open({
             key: frame.sessionId,
@@ -65,6 +70,11 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
             },
           });
         }
+        break;
+      }
+      case 'read_sync': {
+        // 本人在另一端的已读游标推进：直接更新该会话未读缓存（通常清零）。
+        queryClient.setQueryData(queryKeys.unread(frame.sessionId), frame.unread ?? 0);
         break;
       }
       case 'error':
@@ -82,10 +92,30 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
   });
 
   useEffect(() => {
+    // 每次 WS 打开（首次与重连）先做增量同步，再恢复实时帧处理。
+    const runSync = async () => {
+      const { cursors, upsert, advanceCursor } = useChatStore.getState();
+      const updates = await syncSessions(cursors);
+      let hasAny = false;
+      for (const update of updates) {
+        const sessionId = update.session_id;
+        if (!sessionId) continue;
+        for (const raw of update.messages ?? []) {
+          upsert(messageFromHistory(raw, sessionId));
+        }
+        advanceCursor(sessionId, Number(update.latest_seq) || 0);
+        queryClient.setQueryData(queryKeys.unread(sessionId), Number(update.unread) || 0);
+        hasAny = true;
+      }
+      if (hasAny) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.singleSessions });
+      }
+    };
     const next = new CometSocket({
       url: COMET_WS_URL,
       token: session.token,
       verifyToken,
+      onConnected: runSync,
       onFrame: (frame) => handlerRef.current(frame),
       onState: (state) => useChatStore.getState().setConnection(state),
       onUnauthorized: () =>
@@ -100,7 +130,7 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
       next.stop();
       setSocket(null);
     };
-  }, [session.token]);
+  }, [session.token, queryClient]);
 
   return <RealtimeContext.Provider value={socket}>{children}</RealtimeContext.Provider>;
 }

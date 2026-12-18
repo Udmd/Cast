@@ -37,6 +37,17 @@ describe('parseFrame', () => {
     });
   });
 
+  it('parses from_self on a push and read_sync frames', () => {
+    expect(
+      parseFrame(
+        '{"type":"single_chat","to_user_id":2,"client_msg_id":"c1","content":"hi","msg_id":"single:1:2-7","msg_seq":7,"from_user_id":1,"from_self":true}',
+      ),
+    ).toMatchObject({ type: 'single_chat', fromSelf: true, seq: 7 });
+    expect(
+      parseFrame('{"type":"read_sync","session_id":"single:1:2","read_seq":7,"unread":0}'),
+    ).toEqual({ type: 'read_sync', sessionId: 'single:1:2', readSeq: 7, unread: 0 });
+  });
+
   it('derives the session from the peers when msg_id is missing', () => {
     expect(
       parseFrame('{"type":"single_chat","from_user_id":5,"to_user_id":3,"content":"plain"}'),

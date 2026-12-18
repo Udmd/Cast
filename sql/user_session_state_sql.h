@@ -28,6 +28,14 @@ inline std::string SelectReadSeq(int64_t user_id,
         user_id, SqlQuote(session_id));
 }
 
+// /api/sync 批量取某个用户的全部已读游标，走唯一键前缀 uk_user_session(user_id, ...)。
+inline std::string ListReadSeqs(int64_t user_id) {
+    return fmt::format(
+        "SELECT session_id, read_seq FROM user_session_state "
+        "WHERE user_id={}",
+        user_id);
+}
+
 }  // namespace user_session_state
 }  // namespace sql
 }  // namespace zvcast

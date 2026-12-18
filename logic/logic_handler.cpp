@@ -3,6 +3,7 @@
 #include <chrono>
 #include <string>
 
+#include "hot_message.h"
 #include "json_util.h"
 #include "logging.h"
 #include "model.h"
@@ -86,10 +87,21 @@ co::Task<void> LogicHandler::SendUpstream(SeriesWork* series,
     // 2. 一条 Kafka 记录，Push 组和 Persist 组都读它。key=session_id：同会话同分区，保序。
     ChatMessage cm = BuildChatMessage(*req, session_id, msg_seq);
     PushToCometRequest record;
+    record.set_kind(PUSH_KIND_MESSAGE);
     *record.mutable_message() = cm;
+    // 对端 + 发送方自己的其它连接（from_self=true，Comet 会排除 src_conn_id）。
     record.add_targets()->set_user_id(to.value());
+    if (from.value() != to.value()) {
+        auto* self_target = record.add_targets();
+        self_target->set_user_id(from.value());
+        self_target->set_from_self(true);
+    } else {
+        record.mutable_targets(0)->set_from_self(true);
+    }
     record.set_scene(SCENE_SINGLE);
     record.set_to_user_id(to.value());
+    record.set_src_comet_id(req->comet_id());
+    record.set_src_conn_id(req->conn_id());
     std::string payload;
     if (!record.SerializeToString(&payload)) {
         SetError(resp->mutable_error(), 500, "serialize kafka record failed");
@@ -105,6 +117,17 @@ co::Task<void> LogicHandler::SendUpstream(SeriesWork* series,
         SetError(resp->mutable_error(), 500, "send message to kafka failed");
         co_return;
     }
+
+    // 4. 写 Redis 热窗口：ACK 后立刻 /api/sync 或 history 就能读到，不等 Job 落盘。
+    // 写失败不影响 ACK（MySQL 落盘是最终兜底）。
+    const std::string hot_json = HotMessageToJson(cm);
+    const bool hot_ok = co_await redis_->AddHotMessage(
+        series, session_id, msg_seq, hot_json, from.value(), to.value(),
+        cm.timestamp_ms());
+    if (!hot_ok) {
+        LOG_WARN("AddHotMessage failed session={} seq={}", session_id, msg_seq);
+    }
+
     *resp->mutable_message() = std::move(cm);
     SetError(resp->mutable_error(), 0, "ok");
 }

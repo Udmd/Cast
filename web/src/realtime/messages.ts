@@ -77,6 +77,8 @@ export interface ChatMessage {
   time: number;
   status: MessageStatus;
   error?: string;
+  /** 本人其它端发来的回显（下行帧 from_self=true） */
+  fromSelf?: boolean;
 }
 
 export function messageKey(senderId: number, clientMsgId?: string, msgId?: string) {
@@ -100,32 +102,67 @@ export function messageFromHistory(raw: RawHistoryMessage, sessionId: string): C
   };
 }
 
+/** 去重主键之一：(session_id, msg_seq)（历史/同步/实时合并时都必须无重复） */
+export function seqKey(item: Pick<ChatMessage, 'sessionId' | 'seq'>) {
+  return item.seq !== undefined ? `${item.sessionId}#${item.seq}` : null;
+}
+
 /**
  * 合并历史与实时条目：
- * 历史按 msg_seq 升序；实时条目保持到达顺序接在后面，已出现在历史中的（同 msg_id 或同 key）去掉。
+ * 历史按 msg_seq 升序；实时条目保持到达顺序接在后面，已出现在历史中的（同 key、同 msg_id
+ * 或同 (session_id, msg_seq)）去掉。
  */
 export function mergeTimeline(history: ChatMessage[], live: ChatMessage[]): ChatMessage[] {
   const byKey = new Map<string, ChatMessage>();
-  for (const item of history) byKey.set(item.key, item);
-  const sorted = [...byKey.values()].sort((a, b) => seqOf(a) - seqOf(b) || a.time - b.time);
+  const historySeqs = new Set<string>();
+  for (const item of history) {
+    byKey.set(item.key, item);
+  }
+  const sorted: ChatMessage[] = [];
   const msgIds = new Set<string>();
-  for (const item of sorted) if (item.msgId) msgIds.add(item.msgId);
-  const tail = live.filter(
-    (item) => !byKey.has(item.key) && !(item.msgId && msgIds.has(item.msgId)),
-  );
-  return [...sorted, ...tail];
+  for (const item of [...byKey.values()].sort((a, b) => seqOf(a) - seqOf(b) || a.time - b.time)) {
+    const sk = seqKey(item);
+    if (sk && historySeqs.has(sk)) continue;
+    if (sk) historySeqs.add(sk);
+    if (item.msgId) msgIds.add(item.msgId);
+    sorted.push(item);
+  }
+  const tail = live.filter((item) => {
+    if (byKey.has(item.key)) return false;
+    if (item.msgId && msgIds.has(item.msgId)) return false;
+    const sk = seqKey(item);
+    return !(sk && historySeqs.has(sk));
+  });
+  // 实时条目内部也按 (session_id, msg_seq) 去重
+  const seenLiveSeqs = new Set<string>();
+  const dedupedTail = tail.filter((item) => {
+    const sk = seqKey(item);
+    if (!sk) return true;
+    if (historySeqs.has(sk) || seenLiveSeqs.has(sk)) return false;
+    seenLiveSeqs.add(sk);
+    return true;
+  });
+  return [...sorted, ...dedupedTail];
 }
 
 function seqOf(item: ChatMessage) {
   return item.seq ?? Number.MAX_SAFE_INTEGER;
 }
 
-/** 同 key 合并（本端待确认消息被 ACK / 服务端回推补全），否则追加；超过 limit 丢弃最旧的 */
+/**
+ * 同 key 或同 (session_id, msg_seq) 合并（本端待确认消息被 ACK / 服务端回推/同步补全），
+ * 否则追加；超过 limit 丢弃最旧的。
+ */
 export function upsertItem(list: ChatMessage[], item: ChatMessage, limit = 500): ChatMessage[] {
-  const index = list.findIndex((entry) => entry.key === item.key);
+  let index = list.findIndex((entry) => entry.key === item.key);
+  if (index < 0 && item.seq !== undefined) {
+    index = list.findIndex(
+      (entry) => entry.sessionId === item.sessionId && entry.seq === item.seq,
+    );
+  }
   if (index >= 0) {
     const next = [...list];
-    next[index] = { ...list[index], ...item };
+    next[index] = { ...list[index], ...item, key: list[index].key };
     return next;
   }
   const next = [...list, item];
