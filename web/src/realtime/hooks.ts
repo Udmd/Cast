@@ -1,4 +1,5 @@
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
+import { App } from 'antd';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { readableError } from '../api/errors';
 import { fetchHistory, markRead } from '../api/sessions';
@@ -164,4 +165,78 @@ export function useSender(peerId: number, sessionId: string) {
     [deliver],
   );
   return { send, retry };
+}
+
+
+/** 撤回（占新序号的控制消息）与仅自己删除（不占序号） */
+export function useMessageActions(sessionId: string) {
+  const socket = useRealtime();
+  const session = useSession();
+  const queryClient = useQueryClient();
+  const { message: toast } = App.useApp();
+
+  const recall = useCallback(
+    async (item: ChatMessage) => {
+      if (!socket || item.seq === undefined) return;
+      const clientMsgId = newClientMsgId();
+      try {
+        const ack = await socket.sendMessage({
+          type: 'recall',
+          session_id: sessionId,
+          msg_seq: item.seq,
+          client_msg_id: clientMsgId,
+        });
+        // 发送连接本身不收自回显推送；ACK 后本地补一条撤回控制消息。
+        useChatStore.getState().upsert({
+          key: messageKey(session.userId, undefined, ack.msgId ?? `recall-${item.seq}-${clientMsgId}`),
+          sessionId,
+          msgId: ack.msgId,
+          seq: splitMsgId(ack.msgId)?.seq,
+          senderId: session.userId,
+          text: '消息已撤回',
+          time: Date.now(),
+          status: 'sent',
+          msgType: 'recall',
+          recallMsgSeq: item.seq,
+        });
+      } catch (error) {
+        toast.error(readableError(error, '撤回失败'));
+      }
+    },
+    [socket, session.userId, sessionId, toast],
+  );
+
+  const remove = useCallback(
+    async (item: ChatMessage) => {
+      if (!socket || item.seq === undefined) return;
+      try {
+        await socket.sendMessage({
+          type: 'delete',
+          session_id: sessionId,
+          msg_seq: item.seq,
+          client_msg_id: newClientMsgId(),
+        });
+        useChatStore.getState().removeSeq(sessionId, item.seq);
+        void queryClient.invalidateQueries({ queryKey: queryKeys.history(sessionId) });
+      } catch (error) {
+        toast.error(readableError(error, '删除失败'));
+      }
+    },
+    [socket, sessionId, queryClient, toast],
+  );
+
+  return { recall, remove };
+}
+
+
+/** 正在输入：客户端最多 2 秒发一次，服务端仍会按会话+用户 3 秒节流 */
+export function useTyping(sessionId: string) {
+  const socket = useRealtime();
+  const lastAt = useRef(0);
+  return useCallback(() => {
+    const now = Date.now();
+    if (!socket || now - lastAt.current < 2000) return;
+    lastAt.current = now;
+    socket.sendTyping({ type: 'typing', session_id: sessionId });
+  }, [socket, sessionId]);
 }

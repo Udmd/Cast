@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <fstream>
+#include <sstream>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -10,7 +11,9 @@
 #include "http_server_internal.h"
 #include "json_util.h"
 #include "logging.h"
+#include "message_dao.h"
 #include "model.h"
+#include "redis_store.h"
 
 namespace zvcast {
 
@@ -100,6 +103,32 @@ void finish_json_raw(const RequestContextPtr& ctx, int code,
                 std::move(body), CorsHeaders());
 }
 
+co::Task<bool> LoadHiddenMap(RedisStore* redis, MessageDao* messages,
+                             SeriesWork* series, int64_t user_id,
+                             RedisStore::HiddenMap* out) {
+    if (!redis || !messages || !out) co_return false;
+    auto cached = co_await redis->GetHiddenCache(series, user_id);
+    if (cached) {
+        *out = std::move(*cached);
+        co_return true;
+    }
+    auto [ok, rows, err] =
+        co_await co::Await<bool, std::vector<std::pair<std::string, int64_t>>,
+                           std::string>([&](auto done) {
+            messages->ListHiddenForUser(series, user_id, std::move(done));
+        });
+    if (!ok) {
+        LOG_WARN("ListHiddenForUser failed uid={} err={}", user_id, err);
+        co_return false;
+    }
+    out->clear();
+    for (const auto& [sid, seq] : rows) {
+        if (!sid.empty() && seq > 0) (*out)[sid].insert(seq);
+    }
+    co_await redis->SaveHiddenCache(series, user_id, *out);
+    co_return true;
+}
+
 void finish_error(const RequestContextPtr& ctx, int code,
                   const std::string& message) {
     // 业务码直接当 HTTP 状态码用（400/401/403/404/405/409/500）。
@@ -115,6 +144,30 @@ HttpApiServer::HttpApiServer(uint16_t port, Deps deps, const Config& config)
     : deps_(deps),
       sync_max_messages_(config.sync_max_messages > 0 ? config.sync_max_messages : 100),
       server_(port, "logic_http_server") {
+    {
+        std::stringstream ss(config.admin_user_ids);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            const auto b = item.find_first_not_of(" \t\r\n");
+            const auto e = item.find_last_not_of(" \t\r\n");
+            if (b == std::string::npos) continue;
+            try {
+                const int64_t id = std::stoll(item.substr(b, e - b + 1));
+                if (id > 0) admin_ids_.insert(id);
+            } catch (...) {
+            }
+        }
+    }
+    {
+        std::stringstream ss(config.admin_accounts);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            const auto b = item.find_first_not_of(" \t\r\n");
+            const auto e = item.find_last_not_of(" \t\r\n");
+            if (b == std::string::npos) continue;
+            admin_accounts_.insert(item.substr(b, e - b + 1));
+        }
+    }
     detail::g_cors_allow_origin = config.cors_allow_origin;
     server_.setMaxConcurrency(config.http_max_concurrency);
     server_.setHttpCallback([this](const RequestContextPtr& c) { onRequest(c); });
@@ -142,6 +195,13 @@ void HttpApiServer::onRequest(const RequestContextPtr& ctx) {
         {"/api/session/mark_read", &HttpApiServer::handleMarkRead},
         {"/api/session/unread", &HttpApiServer::handleUnread},
         {"/api/sync", &HttpApiServer::handleSync},
+        {"/api/session/message_delete", &HttpApiServer::handleDeleteMessage},
+        {"/api/session/delete_message", &HttpApiServer::handleDeleteMessage},
+        {"/api/session/hide_message", &HttpApiServer::handleDeleteMessage},
+        {"/api/message/delete", &HttpApiServer::handleDeleteMessage},
+        {"/api/message/delete_self", &HttpApiServer::handleDeleteMessage},
+        {"/api/session/message/delete", &HttpApiServer::handleDeleteMessage},
+        {"/api/session/delete", &HttpApiServer::handleDeleteMessage},
     };
     const auto it = kRoutes.find(ctx->path);
     if (it == kRoutes.end()) {
@@ -191,13 +251,17 @@ bool HttpApiServer::CheckSessionAccess(const RequestContextPtr& ctx,
 }
 
 co::Task<void> HttpApiServer::IssueToken(RequestContextPtr ctx, int64_t user_id,
-                                         std::string name) {
+                                         std::string name,
+                                         const std::string& account) {
     const std::string token = detail::GenerateSecureToken();
     const bool saved = co_await deps_.redis->SetToken(request_series(ctx), token,
                                                       user_id, 24 * 3600);
     if (!saved) {
         finish_error(ctx, 500, "save token to redis failed");
         co_return;
+    }
+    if (admin_ids_.count(user_id) > 0 || admin_accounts_.count(account) > 0) {
+        co_await deps_.redis->SetAdminFlag(request_series(ctx), user_id);
     }
     JsonObj data;
     data.I64("user_id", user_id).Str("token", token).Str("name", name);

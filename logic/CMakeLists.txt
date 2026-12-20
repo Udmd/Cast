@@ -27,6 +27,7 @@ add_executable(logic_server
   session_dao.cpp
   message_dao.cpp
   user_session_state_dao.cpp
+  ${CMAKE_SOURCE_DIR}/job/comet_srpc_client.cpp
 )
 
 target_link_libraries(logic_server

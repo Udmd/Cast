@@ -27,6 +27,7 @@ enum MsgType {
   MSG_TYPE_TEXT = 1;
   MSG_TYPE_SYSTEM = 2;
   reserved 3, 4;
+  MSG_TYPE_RECALL = 5;   // 撤回控制消息：content 引用被撤回的 msg_seq
 }
 
 message ErrorInfo {
@@ -44,6 +45,21 @@ message ChatMessage {
   MsgType msg_type = 6;
   string content_json = 7;   // 推送帧 JSON，Comet 原样下发
   string client_msg_id = 8;  // 客户端 ID：只用于 ACK 匹配（基础版不做幂等）
+  // MSG_TYPE_RECALL 时携带被撤回原消息的元数据（Persist 用它更新/建撤回墓碑）。
+  int64 recall_msg_seq = 9;
+  int64 recall_target_sender_id = 10;
+  string recall_target_msg_type = 11;
+  int64 recall_target_timestamp_ms = 12;
+  string recall_target_client_msg_id = 13;
+}
+
+// 上行帧类别（WS type → 内部动作）。老客户端不填 = 普通消息。
+enum UpstreamKind {
+  UPSTREAM_UNSPECIFIED = 0;
+  UPSTREAM_MESSAGE = 1;
+  UPSTREAM_RECALL = 2;   // WS {"type":"recall","session_id":...,"msg_seq":target}
+  UPSTREAM_DELETE = 3;   // WS {"type":"delete","session_id":...,"msg_seq":target} 仅自己删除
+  UPSTREAM_TYPING = 4;   // WS {"type":"typing","session_id":...} 不发号/不落盘
 }
 
 // ========== LogicService（Comet → Logic :9100）==========
@@ -69,6 +85,9 @@ message UpstreamMessageRequest {
   string content_json = 8;     // 浏览器上行的整帧 JSON
   string comet_id = 9;         // 来源 Comet（基础版只用于日志）
   string conn_id = 10;
+  UpstreamKind kind = 11;
+  string session_id = 12;      // recall / delete 的目标会话
+  int64 msg_seq = 13;          // recall / delete 的目标消息序号
 }
 
 message UpstreamMessageReply {
@@ -97,8 +116,10 @@ service LogicService {
 // 推送记录类型。老记录没有 kind（0），按普通消息处理。
 enum PushKind {
   PUSH_KIND_UNSPECIFIED = 0;
-  PUSH_KIND_MESSAGE = 1;    // 单聊消息（ChatMessage）
-  PUSH_KIND_READ_SYNC = 2;  // 已读游标同步，推给本人全部连接
+  PUSH_KIND_MESSAGE = 1;      // 单聊消息（ChatMessage）
+  PUSH_KIND_READ_SYNC = 2;    // 已读游标同步，推给本人全部连接
+  PUSH_KIND_READ_RECEIPT = 3; // 已读回执，只推给会话对端
+  PUSH_KIND_TYPING = 4;       // 正在输入，Logic → 目标 Comet 直连 RPC
 }
 
 message FanoutTarget {
@@ -112,6 +133,19 @@ message ReadSyncPayload {
   string session_id = 2;
   int64 read_seq = 3;
   int64 unread = 4;
+}
+
+message ReadReceiptPayload {
+  int64 reader = 1;        // 已读用户 uid
+  string session_id = 2;
+  int64 read_seq = 3;
+}
+
+message TypingPayload {
+  int64 from_user_id = 1;
+  int64 to_user_id = 2;
+  string session_id = 3;
+  int64 timestamp_ms = 4;
 }
 
 // Kafka value（key = session_id）。Push 组和 Persist 组读同一条记录：
@@ -128,6 +162,8 @@ message PushToCometRequest {
   ReadSyncPayload read_sync = 11;
   string src_comet_id = 12;      // 上行来源 Comet；同 Comet 自回显时用来判断是否跳过源连接
   string src_conn_id = 13;       // 上行来源连接；发送方自己其它连接不包含它
+  ReadReceiptPayload read_receipt = 14;
+  TypingPayload typing = 15;
 }
 
 message PushToCometReply {

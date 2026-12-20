@@ -291,6 +291,34 @@ void WsServer::PushReadSync(int64_t user_id, const std::string& session_id,
                  std::make_shared<const std::string>(frame));
 }
 
+void WsServer::PushReadReceipt(int64_t user_id, const std::string& session_id,
+                               int64_t reader, int64_t read_seq) {
+    if (user_id <= 0 || session_id.empty()) return;
+    const std::string frame =
+        JsonObj()
+            .Str("type", "read_receipt")
+            .Str("session_id", session_id)
+            .I64("reader", reader)
+            .I64("read_seq", read_seq)
+            .Dump();
+    SendTextMany(registry_->ConnsForUsers({user_id}),
+                 std::make_shared<const std::string>(frame));
+}
+
+void WsServer::PushTyping(int64_t user_id, const std::string& session_id,
+                          int64_t from_user_id, int64_t to_user_id) {
+    if (user_id <= 0 || session_id.empty()) return;
+    const std::string frame =
+        JsonObj()
+            .Str("type", "typing")
+            .Str("session_id", session_id)
+            .I64("from_user_id", from_user_id)
+            .I64("to_user_id", to_user_id)
+            .Dump();
+    SendTextMany(registry_->ConnsForUsers({user_id}),
+                 std::make_shared<const std::string>(frame));
+}
+
 // 在所属 loop 上执行：只解析、start RPC，然后立刻返回。
 void WsServer::HandleText(ConnToken token, int64_t user_id,
                           const std::string& conn_id, const std::string& payload) {
@@ -299,13 +327,34 @@ void WsServer::HandleText(ConnToken token, int64_t user_id,
         SendText(token, MakeWsErrorFrame("", "invalid message format"));
         return;
     }
-    if (meta.type != "single_chat") {
-        SendText(token, MakeWsErrorFrame(meta.client_msg_id, "unsupported type"));
+    const bool is_chat = meta.type == "single_chat";
+    const bool is_recall = meta.type == "recall";
+    const bool is_delete =
+        meta.type == "delete" || meta.type == "delete_self" ||
+        meta.type == "hide" || meta.type == "message_delete" ||
+        meta.type == "delete_message";
+    const bool is_typing = meta.type == "typing";
+    if (!is_chat && !is_recall && !is_delete && !is_typing) {
+        SendText(token,
+                 MakeWsErrorFrame(meta.client_msg_id, "unsupported type"));
         return;
     }
-    if (meta.to_user_id <= 0) {
+    if (is_chat && meta.to_user_id <= 0) {
         SendText(token,
                  MakeWsErrorFrame(meta.client_msg_id, "to_user_id must be positive"));
+        return;
+    }
+    if (is_typing && meta.session_id.empty() && meta.to_user_id <= 0) {
+        SendText(token, MakeWsErrorFrame(meta.client_msg_id,
+                                         "session_id or to_user_id is required",
+                                         400));
+        return;
+    }
+    if ((is_recall || is_delete) &&
+        (meta.session_id.empty() || meta.msg_seq <= 0)) {
+        SendText(token, MakeWsErrorFrame(meta.client_msg_id,
+                                         "session_id and msg_seq are required",
+                                         400));
         return;
     }
 
@@ -317,20 +366,42 @@ void WsServer::HandleText(ConnToken token, int64_t user_id,
     req.set_comet_id(cfg_.comet_id);
     req.set_conn_id(conn_id);
     req.set_content_json(payload);
+    if (is_recall) {
+        req.set_kind(UPSTREAM_RECALL);
+        req.set_session_id(meta.session_id);
+        req.set_msg_seq(meta.msg_seq);
+    } else if (is_delete) {
+        req.set_kind(UPSTREAM_DELETE);
+        req.set_session_id(meta.session_id);
+        req.set_msg_seq(meta.msg_seq);
+    } else if (is_typing) {
+        req.set_kind(UPSTREAM_TYPING);
+        req.set_session_id(meta.session_id);
+    }
 
     // 回调在 workflow 线程：只拿 token，经 SendText → defer 回所属 loop 再写。
     const std::string client_msg_id = meta.client_msg_id;
     const bool started = logic_->SendUpstream(
-        req, [this, token, client_msg_id](bool ok, UpstreamMessageReply rep) {
+        req, [this, token, client_msg_id, is_typing](bool ok,
+                                                     UpstreamMessageReply rep) {
             if (!ok) {
-                LOG_ERROR("SendUpstream failed code={} msg={}", rep.error().code(),
-                          rep.error().message());
-                SendText(token, MakeWsErrorFrame(client_msg_id, "send failed"));
+                const int code = rep.error().code();
+                std::string msg = rep.error().message();
+                if (msg.empty()) msg = "send failed";
+                LOG_ERROR("SendUpstream failed code={} msg={}", code, msg);
+                if (!is_typing || !client_msg_id.empty()) {
+                    SendText(token, MakeWsErrorFrame(client_msg_id, msg,
+                                                     code > 0 ? code : 500));
+                }
                 return;
             }
+            // typing 是易失事件：成功不回 ACK，避免给旧客户端/发送端增加无用帧。
+            if (is_typing) return;
             SendText(token, MakeWsAckFrame(client_msg_id, rep.message().msg_id()));
         });
-    if (!started) SendText(token, MakeWsErrorFrame(client_msg_id, "send failed"));
+    if (!started && (!is_typing || !client_msg_id.empty())) {
+        SendText(token, MakeWsErrorFrame(client_msg_id, "send failed", 500));
+    }
 }
 
 void WsServer::ThreadMain(LoopSlot* slot) {

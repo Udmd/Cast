@@ -27,6 +27,7 @@ export interface RawHistoryMessage {
   timestamp_ms: number;
   msg_type: string;
   content: unknown;
+  recalled?: boolean;
 }
 
 export interface RawSyncSession {

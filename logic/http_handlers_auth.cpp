@@ -66,7 +66,7 @@ co::Task<void> HttpApiServer::handleRegister(RequestContextPtr ctx) {
         finish_error(ctx, 500, fmt::format("register user failed: {}", create_err));
         co_return;
     }
-    co_await IssueToken(ctx, user_id, name);
+    co_await IssueToken(ctx, user_id, name, account);
 }
 
 co::Task<void> HttpApiServer::handleLogin(RequestContextPtr ctx) {
@@ -95,7 +95,7 @@ co::Task<void> HttpApiServer::handleLogin(RequestContextPtr ctx) {
         finish_error(ctx, 401, "invalid password");
         co_return;
     }
-    co_await IssueToken(ctx, user.id, user.name);
+    co_await IssueToken(ctx, user.id, user.name, user.account);
 }
 
 }  // namespace zvcast

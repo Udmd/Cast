@@ -24,6 +24,23 @@ class CometPushService::Impl : public CometService::Service {
                 uid = request->targets(0).user_id();
             }
             ws_->PushReadSync(uid, rs.session_id(), rs.read_seq(), rs.unread());
+        } else if (request->kind() == PUSH_KIND_READ_RECEIPT) {
+            const auto& rr = request->read_receipt();
+            int64_t uid = request->targets_size() > 0
+                              ? request->targets(0).user_id()
+                              : (request->to_user_id() > 0
+                                     ? request->to_user_id()
+                                     : 0);
+            ws_->PushReadReceipt(uid, rr.session_id(), rr.reader(),
+                                 rr.read_seq());
+        } else if (request->kind() == PUSH_KIND_TYPING) {
+            const auto& tp = request->typing();
+            int64_t uid = tp.to_user_id();
+            if (uid <= 0 && request->targets_size() > 0) {
+                uid = request->targets(0).user_id();
+            }
+            ws_->PushTyping(uid, tp.session_id(), tp.from_user_id(),
+                            tp.to_user_id());
         } else {
             std::vector<PushTarget> targets;
             targets.reserve(request->targets_size());

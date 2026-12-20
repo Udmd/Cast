@@ -13,6 +13,7 @@ namespace zvcast {
 inline MsgType MsgTypeFromString(const std::string& s) {
     if (s == "text") return MSG_TYPE_TEXT;
     if (s == "system") return MSG_TYPE_SYSTEM;
+    if (s == "recall") return MSG_TYPE_RECALL;
     return MSG_TYPE_UNSPECIFIED;
 }
 
@@ -22,6 +23,8 @@ inline const char* MsgTypeToString(MsgType v) {
             return "text";
         case MSG_TYPE_SYSTEM:
             return "system";
+        case MSG_TYPE_RECALL:
+            return "recall";
         default:
             return "";
     }

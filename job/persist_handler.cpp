@@ -89,6 +89,32 @@ std::vector<MySQLTransactionStep> BuildPersistSteps(
     return steps;
 }
 
+// 撤回控制消息的落盘动作：upsert 目标消息为 recalled=1 / content_json=''。
+// 放在 message 行插入之后执行；目标不存在时会插入一条 recalled=1 墓碑行，
+// 之后原消息再到达撞主键时保留墓碑，最终状态仍为已撤回。
+std::vector<MySQLTransactionStep> BuildRecallSteps(
+    const std::vector<PushToCometRequest>& reqs) {
+    std::vector<MySQLTransactionStep> steps;
+    for (const auto& req : reqs) {
+        const ChatMessage& msg = req.message();
+        int64_t target_seq = msg.recall_msg_seq();
+        if (msg.msg_type() != MSG_TYPE_RECALL && target_seq <= 0) continue;
+        if (target_seq <= 0) {
+            // 兼容只带了 content_json 的旧记录：从 recall content 里找 target。
+            // 正常 Logic 都会填 recall_msg_seq，这里不额外解析。
+            continue;
+        }
+        MySQLTransactionStep step;
+        step.name = "recall_target";
+        step.sql = sql::message::UpsertRecalled(
+            msg.session_id(), target_seq, msg.recall_target_sender_id(),
+            msg.recall_target_msg_type(), msg.recall_target_timestamp_ms(),
+            msg.recall_target_client_msg_id());
+        steps.push_back(std::move(step));
+    }
+    return steps;
+}
+
 // hop 挂在 PersistState：txn → dup 回退 → 逐条 INSERT。
 // insert_one 必须是成员：回调 shared_from_this 保活。不要把步进挂在
 // 会过期的局部 shared_ptr<function> 上，否则 SELECT 后 inflight 挂死。
@@ -99,7 +125,8 @@ struct PersistState : std::enable_shared_from_this<PersistState> {
     std::vector<sql::message::InsertRow> rows;
     int64_t max_seq{0};  // 本批最大 seq，upsert GREATEST
     std::function<void(bool)> cb;
-    std::vector<MySQLTransactionStep> steps;  // 先整事务，dup 再拆开
+    std::vector<MySQLTransactionStep> steps;         // 先整事务，dup 再拆开
+    std::vector<MySQLTransactionStep> recall_steps;  // dup 回退时行插入后补跑
     int attempt{0};  // 非 dup 事务失败已重试次数
 
     void finish(bool ok) {
@@ -107,9 +134,28 @@ struct PersistState : std::enable_shared_from_this<PersistState> {
         if (done) done(ok);
     }
 
+    void apply_recalls(size_t index) {
+        if (index >= recall_steps.size()) {
+            finish(true);
+            return;
+        }
+        push_mysql_query(
+            cur, mysql_url, recall_steps[index].sql,
+            [st = shared_from_this(), index](WFMySQLTask*,
+                                             const MySQLQueryResult& result) {
+                if (!result.success) {
+                    LOG_ERROR("[Persist] recall target update failed: {}",
+                              result.error_msg);
+                    st->finish(false);
+                    return;
+                }
+                st->apply_recalls(index + 1);
+            });
+    }
+
     void insert_one(size_t index) {
         if (index >= rows.size()) {
-            finish(true);
+            apply_recalls(0);
             return;
         }
         push_mysql_query(cur, mysql_url, sql::message::Insert(rows[index]),
@@ -154,9 +200,14 @@ struct PersistState : std::enable_shared_from_this<PersistState> {
             const std::string existing_json = CellStr(cells[0]);
             const int64_t existing_sender = CellI64(cells[1]);
             const std::string existing_client = CellStr(cells[2]);
-            if (existing_json != dup.content_json ||
-                existing_sender != dup.sender_id ||
-                existing_client != dup.client_msg_id) {
+            const bool existing_recalled =
+                cells.size() >= 4 && CellI64(cells[3]) != 0;
+            // 已撤回占位行（含“撤回先于原消息落盘”的墓碑）优先：原消息重放
+            // 时保留 recalled=1，不覆盖。相同内容重放也按成功处理。
+            if (!existing_recalled &&
+                (existing_json != dup.content_json ||
+                 existing_sender != dup.sender_id ||
+                 existing_client != dup.client_msg_id)) {
                 // 主键冲突且内容不同：序号被复用。只打日志，不覆盖已有行。
                 LOG_ERROR(
                     "[Persist] seq reuse session={} seq={} "
@@ -266,8 +317,11 @@ void PersistHandler::HandleBatch(const std::vector<std::string>& values,
             LOG_ERROR("[Persist] bad PushToCometRequest, skipped");
             continue;
         }
-        // read_sync 等控制事件不落盘，只有消息记录写 MySQL。
-        if (req.kind() == PUSH_KIND_READ_SYNC) continue;
+        // read_sync / read_receipt / typing 等控制事件不落盘，只有消息记录写 MySQL。
+        if (req.kind() != PUSH_KIND_MESSAGE &&
+            req.kind() != PUSH_KIND_UNSPECIFIED) {
+            continue;
+        }
         reqs.push_back(std::move(req));
     }
     if (reqs.empty()) {
@@ -284,6 +338,9 @@ void PersistHandler::HandleBatch(const std::vector<std::string>& values,
         done(true);
         return;
     }
+    auto recall_steps = BuildRecallSteps(reqs);
+    auto txn_steps = steps;
+    for (const auto& rs : recall_steps) txn_steps.push_back(rs);
 
     auto st = std::make_shared<PersistState>();
     st->cur = cur;
@@ -291,7 +348,8 @@ void PersistHandler::HandleBatch(const std::vector<std::string>& values,
     st->reqs = std::move(reqs);
     st->rows = std::move(rows);
     st->max_seq = max_seq;
-    st->steps = std::move(steps);
+    st->steps = std::move(txn_steps);
+    st->recall_steps = std::move(recall_steps);
     st->cb = [done = std::move(done)](bool ok) {
         // 没有 DLQ：失败也提交 offset，否则同一条会永远卡住这个分区。
         if (!ok) LOG_ERROR("[Persist] batch dropped after retries");

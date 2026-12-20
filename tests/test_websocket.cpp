@@ -25,6 +25,17 @@ TEST(Websocket, ParseStringIntegers) {
     EXPECT_EQ(meta.to_user_id, 321);
 }
 
+TEST(Websocket, ParseRecallFields) {
+    UpstreamMessageMeta meta;
+    EXPECT_TRUE(ParseUpstreamMessage(
+        R"({"type":"recall","session_id":"single:1:2","msg_seq":7,"client_msg_id":"c9"})",
+        &meta));
+    EXPECT_EQ(meta.type, "recall");
+    EXPECT_EQ(meta.session_id, "single:1:2");
+    EXPECT_EQ(meta.msg_seq, 7);
+    EXPECT_EQ(meta.client_msg_id, "c9");
+}
+
 TEST(Websocket, TypeAloneIsValid) {
     UpstreamMessageMeta only_type;
     EXPECT_TRUE(ParseUpstreamMessage(R"({"type":"ping"})", &only_type));

@@ -35,6 +35,11 @@ export async function markRead(sessionId: string, readSeq: number) {
   await post<unknown>('/api/session/mark_read', { session_id: sessionId, read_seq: readSeq });
 }
 
+/** 仅自己删除（不占序号，不影响对方）；WS 也可发送 delete 帧 */
+export async function deleteMessage(sessionId: string, msgSeq: number) {
+  await post<unknown>('/api/session/message_delete', { session_id: sessionId, msg_seq: msgSeq });
+}
+
 /** 增量同步：cursors = {session_id: 本地已读到的最大 msg_seq}，空对象表示首次 */
 export async function syncSessions(
   cursors: Record<string, number>,

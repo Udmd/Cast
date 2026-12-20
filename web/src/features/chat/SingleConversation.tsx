@@ -2,9 +2,17 @@ import { useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Avatar } from '../../components/Avatar';
 import { EmptyState, ErrorState, LoadingState } from '../../components/LoadState';
-import { useActiveSession, useConversation, useMarkRead, useSender } from '../../realtime/hooks';
+import {
+  useActiveSession,
+  useConversation,
+  useMarkRead,
+  useMessageActions,
+  useSender,
+  useTyping,
+} from '../../realtime/hooks';
 import { singleSessionId } from '../../realtime/messages';
 import { useSession } from '../../stores/auth-store';
+import { useChatStore } from '../../stores/chat-store';
 import { ChatHeader } from './ChatHeader';
 import { Composer } from './Composer';
 import { useSendBlockedReason } from './ConnectionBadge';
@@ -21,6 +29,9 @@ export function SingleConversation({ peerId }: { peerId: number }) {
   const conversation = useConversation(sessionId);
   useMarkRead(sessionId, conversation.items);
   const { send, retry } = useSender(peerId, sessionId);
+  const actions = useMessageActions(sessionId);
+  const typing = useTyping(sessionId);
+  const peerReadSeq = useChatStore((state) => state.peerReadSeq[sessionId] ?? 0);
   const blockedReason = useSendBlockedReason();
   const nameOf = useCallback((id: number) => peerName(id), []);
 
@@ -51,11 +62,15 @@ export function SingleConversation({ peerId }: { peerId: number }) {
           loadingMore={conversation.loadingMore}
           onLoadMore={() => void conversation.loadMore()}
           onRetry={retry}
+          onRecall={(item) => void actions.recall(item)}
+          onDelete={(item) => void actions.remove(item)}
+          peerReadSeq={peerReadSeq}
           empty={<EmptyState title="还没有消息" description="打个招呼，开始聊天吧" />}
         />
       )}
       <Composer
         onSend={(text) => void send(text)}
+        onTyping={typing}
         blockedReason={blockedReason}
         placeholder={`发消息给 ${peerName(peerId)}`}
       />

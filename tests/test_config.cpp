@@ -132,6 +132,32 @@ TEST(Config, BaseDefaults) {
     EXPECT_EQ(cfg.job_max_batch, 32);
 }
 
+TEST(Config, SyncOptionsParsed) {
+    Config defaults = LoadConfig("/nonexistent/zvcast_sync_defaults.conf");
+    EXPECT_EQ(defaults.sync_max_messages, 100);
+    EXPECT_EQ(defaults.hot_window_max_messages, 500);
+    std::string path = WriteTempConfig(
+        "sync_max_messages=20\nhot_window_max_messages=120\n");
+    Config cfg = LoadConfig(path);
+    EXPECT_EQ(cfg.sync_max_messages, 20);
+    EXPECT_EQ(cfg.hot_window_max_messages, 120);
+    std::remove(path.c_str());
+}
+
+TEST(Config, RecallOptionsParsed) {
+    Config defaults = LoadConfig("/nonexistent/zvcast_recall_defaults.conf");
+    EXPECT_EQ(defaults.recall_window_sec, 120);
+    EXPECT_TRUE(defaults.admin_user_ids.empty());
+    EXPECT_EQ(defaults.admin_accounts, "admin");
+    std::string path = WriteTempConfig(
+        "recall_window_sec=5\nadmin_user_ids=1, 7\nadmin_accounts=root,ops\n");
+    Config cfg = LoadConfig(path);
+    EXPECT_EQ(cfg.recall_window_sec, 5);
+    EXPECT_EQ(cfg.admin_user_ids, "1, 7");
+    EXPECT_EQ(cfg.admin_accounts, "root,ops");
+    std::remove(path.c_str());
+}
+
 TEST(Config, CometAndJobKeysParsed) {
     std::string path = WriteTempConfig(
         "comet_id=comet-7\n"

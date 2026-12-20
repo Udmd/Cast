@@ -6,12 +6,15 @@
 namespace zvcast {
 
 class KafkaProducer;
+class MessageDao;
 class RedisStore;
+struct Config;
 
 // srpc 外壳：LogicService 的三个 RPC 各起一个协程，挂在请求 series 上。
 class LogicSrpcService {
    public:
-    LogicSrpcService(RedisStore* redis, KafkaProducer* producer);
+    LogicSrpcService(RedisStore* redis, KafkaProducer* producer,
+                     MessageDao* messages, const Config& cfg);
     ~LogicSrpcService();
 
     bool Start(const std::string& addr, int port);

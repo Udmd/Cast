@@ -1,4 +1,5 @@
 import type { RawHistoryMessage } from '../api/types';
+import type { RecallFrame } from './frames';
 
 /* ---------- 会话 ID ---------- */
 
@@ -79,6 +80,12 @@ export interface ChatMessage {
   error?: string;
   /** 本人其它端发来的回显（下行帧 from_self=true） */
   fromSelf?: boolean;
+  /** 消息类型：text / recall 等 */
+  msgType?: string;
+  /** 撤回控制消息引用的被撤回原消息 msg_seq */
+  recallMsgSeq?: number;
+  /** 原消息已被撤回（content 已清空） */
+  recalled?: boolean;
 }
 
 export function messageKey(senderId: number, clientMsgId?: string, msgId?: string) {
@@ -86,19 +93,71 @@ export function messageKey(senderId: number, clientMsgId?: string, msgId?: strin
   return `m:${msgId ?? Math.random().toString(36).slice(2)}`;
 }
 
+function recallTargetFromContent(content: unknown): number | undefined {
+  const value = parseMaybeJson(content);
+  if (!isRecord(value)) return undefined;
+  const direct = [
+    value.recall_msg_seq,
+    value.target_msg_seq,
+    value.recalled_msg_seq,
+    value.ref_msg_seq,
+    value.msg_seq,
+  ]
+    .map((x) => Number(x))
+    .find((x) => Number.isFinite(x) && x > 0);
+  if (direct !== undefined) return direct;
+  const inner = parseMaybeJson(value.content);
+  if (!isRecord(inner)) return undefined;
+  const nested = [inner.recall_msg_seq, inner.target_msg_seq, inner.msg_seq]
+    .map((x) => Number(x))
+    .find((x) => Number.isFinite(x) && x > 0);
+  return nested;
+}
+
 export function messageFromHistory(raw: RawHistoryMessage, sessionId: string): ChatMessage {
   const senderId = Number(raw.sender_id);
   const clientMsgId = raw.client_msg_id || undefined;
-  return {
+  const msgType = raw.msg_type || 'text';
+  const recalled = Boolean(raw.recalled);
+  const base: ChatMessage = {
     key: messageKey(senderId, clientMsgId, raw.msg_id),
     sessionId,
     msgId: raw.msg_id,
     seq: Number(raw.msg_seq),
     clientMsgId,
     senderId,
-    text: extractText(raw.content),
+    text: recalled ? '消息已撤回' : extractText(raw.content),
     time: Number(raw.timestamp_ms) || Date.now(),
     status: 'sent',
+    msgType,
+    ...(recalled ? { recalled: true } : {}),
+  };
+  if (msgType === 'recall') {
+    base.text = '消息已撤回';
+    base.recallMsgSeq = recallTargetFromContent(raw.content);
+  }
+  return base;
+}
+
+/** 撤回控制消息实时帧 → 时间线条目（渲染层会隐藏被撤回的原文并显示“消息已撤回”） */
+export function messageFromRecall(frame: RecallFrame): ChatMessage {
+  const seq = frame.seq;
+  return {
+    key: messageKey(
+      frame.fromUserId,
+      undefined,
+      frame.msgId ?? `recall-${frame.recallMsgSeq}-${seq ?? 'x'}`,
+    ),
+    sessionId: frame.sessionId,
+    msgId: frame.msgId,
+    seq,
+    senderId: frame.fromUserId,
+    text: '消息已撤回',
+    time: frame.time,
+    status: 'sent',
+    msgType: 'recall',
+    recallMsgSeq: frame.recallMsgSeq,
+    ...(frame.fromSelf ? { fromSelf: true } : {}),
   };
 }
 
@@ -142,7 +201,27 @@ export function mergeTimeline(history: ChatMessage[], live: ChatMessage[]): Chat
     seenLiveSeqs.add(sk);
     return true;
   });
-  return [...sorted, ...dedupedTail];
+  const combined = [...sorted, ...dedupedTail];
+  // 撤回控制消息出现时，被撤回的原消息不再展示，只保留“消息已撤回”系统行；
+  // 只有原消息本身带 recalled=true（且当前页没有控制消息）时也显示占位。
+  const recalledTargets = new Set<string>();
+  for (const item of combined) {
+    if (item.msgType === 'recall' && item.recallMsgSeq !== undefined) {
+      recalledTargets.add(`${item.sessionId}#${item.recallMsgSeq}`);
+    }
+  }
+  const result: ChatMessage[] = [];
+  for (const item of combined) {
+    if (item.msgType === 'recall') {
+      result.push({ ...item, text: '消息已撤回' });
+      continue;
+    }
+    const sk = seqKey(item);
+    if (sk && recalledTargets.has(sk)) continue;
+    if (item.recalled) result.push({ ...item, text: '消息已撤回' });
+    else result.push(item);
+  }
+  return result;
 }
 
 function seqOf(item: ChatMessage) {

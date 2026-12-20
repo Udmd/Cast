@@ -10,6 +10,7 @@
 #include "user_session_state_dao.h"
 
 #include <cstdint>
+#include <set>
 #include <string>
 
 namespace zvcast {
@@ -53,6 +54,7 @@ class HttpApiServer {
     co::Task<void> handleMarkRead(RequestContextPtr ctx);
     co::Task<void> handleUnread(RequestContextPtr ctx);
     co::Task<void> handleSync(RequestContextPtr ctx);
+    co::Task<void> handleDeleteMessage(RequestContextPtr ctx);
 
     // 从 Authorization: Bearer <token> 取 token 查 Redis。失败已回 401，返回 0。
     co::Task<int64_t> Authenticate(RequestContextPtr ctx);
@@ -61,10 +63,12 @@ class HttpApiServer {
                             const std::string& session_id);
     // 登录 / 注册成功后发 token 并回包。
     co::Task<void> IssueToken(RequestContextPtr ctx, int64_t user_id,
-                              std::string name);
+                              std::string name, const std::string& account);
 
     Deps deps_;
     int sync_max_messages_{100};  // /api/sync 每会话最多返回条数
+    std::set<int64_t> admin_ids_;
+    std::set<std::string> admin_accounts_;
     ::zvcast::net::HttpServerLite server_;  // workflow HTTP 监听
 };
 

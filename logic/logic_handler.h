@@ -1,26 +1,35 @@
 #pragma once
 
+#include <map>
+#include <set>
+#include <string>
+
 #include "co_task.h"
+#include "config.h"
+#include "job/comet_srpc_client.h"
 #include "kafka_producer.h"
+#include "message_dao.h"
 #include "redis_store.h"
 #include "series_push.h"
 #include "zvcast.pb.h"
 
 namespace zvcast {
 
-// Logic 的三个 RPC 业务。srpc 外壳（srpc_service.cpp）只负责把协程挂到
+// Logic 的 RPC 业务。srpc 外壳（srpc_service.cpp）只负责把协程挂到
 // 请求 series 上；series 跑完 srpc 才回包，所以 request / response 指针在
 // 协程结束前一直有效。
 class LogicHandler {
    public:
+    LogicHandler(RedisStore* redis, KafkaProducer* producer, MessageDao* messages,
+                 const Config& cfg);
     LogicHandler(RedisStore* redis, KafkaProducer* producer)
-        : redis_(redis), producer_(producer) {}
+        : LogicHandler(redis, producer, nullptr, Config{}) {}
 
     // GET token:<token> → uid，再 HSET route:<uid> conn_id comet_id。
     co::Task<void> VerifyToken(SeriesWork* series, const VerifyTokenRequest* req,
                                VerifyTokenReply* resp);
 
-    // 上行单聊：INCR 发号 → 组 ChatMessage → produce(acks=all) → 回 ACK。
+    // 上行入口：按 req->kind 分发单聊消息 / 撤回 / 仅自己删除。
     co::Task<void> SendUpstream(SeriesWork* series,
                                 const UpstreamMessageRequest* req,
                                 UpstreamMessageReply* resp);
@@ -30,8 +39,27 @@ class LogicHandler {
                                SimpleReply* resp);
 
    private:
+    co::Task<void> SendChat(SeriesWork* series,
+                            const UpstreamMessageRequest* req,
+                            UpstreamMessageReply* resp);
+    co::Task<void> HandleRecall(SeriesWork* series,
+                                const UpstreamMessageRequest* req,
+                                UpstreamMessageReply* resp);
+    co::Task<void> HandleDeleteSelf(SeriesWork* series,
+                                    const UpstreamMessageRequest* req,
+                                    UpstreamMessageReply* resp);
+    co::Task<void> HandleTyping(SeriesWork* series,
+                                const UpstreamMessageRequest* req,
+                                UpstreamMessageReply* resp);
+    bool IsAdminUid(int64_t uid) const;
+
     RedisStore* redis_;
     KafkaProducer* producer_;  // topic push_to_comet
+    MessageDao* messages_;     // 撤回校验回源 / 仅自己删除
+    int recall_window_sec_{120};
+    std::set<int64_t> admin_user_ids_;
+    std::map<std::string, std::string> comet_addrs_;  // comet_id → host:port
+    CometSrpcClient comet_client_;  // typing 直连目标 Comet Push RPC
 };
 
 }  // namespace zvcast

@@ -113,7 +113,7 @@ int RunLogic(const Config& cfg) {
     UserSessionStateDao state_dao(mysql_url);
 
     // RPC 与 HTTP 共用同一套 Redis / Kafka / DAO；Logic 进程本身无状态。
-    LogicSrpcService rpc(&redis, &producer);
+    LogicSrpcService rpc(&redis, &producer, &message_dao, cfg);
     if (!rpc.Start(cfg.listen_addr, cfg.listen_port)) {
         LOG_ERROR("Failed to start Logic srpc server");
         return 1;

@@ -13,7 +13,7 @@ import { userChatPath } from '../features/chat/paths';
 import { useSession } from '../stores/auth-store';
 import { useChatStore } from '../stores/chat-store';
 import { messageFromPush, type DownFrame } from './frames';
-import { messageFromHistory } from './messages';
+import { messageFromHistory, messageFromRecall } from './messages';
 import { CometSocket } from './socket';
 
 const RealtimeContext = createContext<CometSocket | null>(null);
@@ -72,9 +72,30 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
         }
         break;
       }
+      case 'recall': {
+        upsert(messageFromRecall(frame));
+        const known = queryClient
+          .getQueryData<SingleSession[]>(queryKeys.singleSessions)
+          ?.some((item) => item.sessionId === frame.sessionId);
+        if (!known) void queryClient.invalidateQueries({ queryKey: queryKeys.singleSessions });
+        if (!frame.fromSelf && frame.sessionId !== activeSessionId && frame.fromUserId !== session.userId) {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.unread(frame.sessionId) });
+        }
+        break;
+      }
       case 'read_sync': {
         // 本人在另一端的已读游标推进：直接更新该会话未读缓存（通常清零）。
         queryClient.setQueryData(queryKeys.unread(frame.sessionId), frame.unread ?? 0);
+        break;
+      }
+      case 'read_receipt': {
+        if (frame.readSeq !== undefined) {
+          useChatStore.getState().setPeerReadSeq(frame.sessionId, frame.readSeq);
+        }
+        break;
+      }
+      case 'typing': {
+        useChatStore.getState().setTyping(frame.sessionId, Date.now());
         break;
       }
       case 'error':

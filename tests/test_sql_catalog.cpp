@@ -7,6 +7,7 @@
 
 #include "sql/message_sql.h"
 #include "sql/session_sql.h"
+#include "sql/user_message_hidden_sql.h"
 #include "sql/user_session_state_sql.h"
 #include "sql/user_sql.h"
 
@@ -62,6 +63,45 @@ TEST(MessageSql, ListAndSelectEmbedCols) {
     EXPECT_NE(by_pk.find("content_json"), std::string::npos);
 }
 
+TEST(MessageSql, ListAfterDescAndBatch) {
+    const auto one = zvcast::sql::message::ListAfterDesc("single:1:2", 7, 51);
+    EXPECT_NE(one.find("msg_seq>7"), std::string::npos);
+    EXPECT_NE(one.find("ORDER BY msg_seq DESC LIMIT 51"), std::string::npos);
+    EXPECT_NE(one.find("'single:1:2'"), std::string::npos);
+
+    const std::vector<std::pair<std::string, int64_t>> queries = {
+        {"single:1:2", 3}, {"single:1:4", 0}};
+    const auto batch = zvcast::sql::message::ListAfterBatch(queries, 11);
+    EXPECT_NE(batch.find("session_id IN ('single:1:2', 'single:1:4')"),
+              std::string::npos);
+    EXPECT_NE(batch.find("msg_seq>0"), std::string::npos);  // 最小 cursor 下界
+    EXPECT_NE(batch.find("ORDER BY session_id, msg_seq DESC"),
+              std::string::npos);
+    EXPECT_EQ(zvcast::sql::message::ListAfterBatch({}, 11), "");
+}
+
+TEST(MessageSql, RecalledColumnAndUpsert) {
+    const auto upsert = zvcast::sql::message::UpsertRecalled(
+        "single:1:2", 7, 1, "text", 1000, "c1");
+    EXPECT_NE(upsert.find("INSERT INTO message"), std::string::npos);
+    EXPECT_NE(upsert.find("'', 1000, 'c1', 1)"), std::string::npos);
+    EXPECT_NE(upsert.find("ON DUPLICATE KEY UPDATE content_json='', recalled=1"),
+              std::string::npos);
+    const auto full = zvcast::sql::message::SelectFullByPk("single:1:2", 7);
+    EXPECT_NE(full.find("recalled"), std::string::npos);
+}
+
+TEST(UserMessageHiddenSql, InsertIgnoreAndList) {
+    const auto ins =
+        zvcast::sql::user_message_hidden::InsertIgnore(3, "single:1:2", 7);
+    EXPECT_NE(ins.find("INSERT IGNORE INTO user_message_hidden"),
+              std::string::npos);
+    EXPECT_NE(ins.find("3, 'single:1:2', 7"), std::string::npos);
+    const auto list = zvcast::sql::user_message_hidden::ListByUser(3);
+    EXPECT_NE(list.find("WHERE user_id=3"), std::string::npos);
+    EXPECT_NE(list.find("msg_seq"), std::string::npos);
+}
+
 TEST(SessionSql, UpsertUsesGreatest) {
     const auto single =
         zvcast::sql::session::UpsertSingle("single:1:2", 1, 2, 9);
@@ -84,5 +124,11 @@ TEST(UserSessionStateSql, UpsertUsesGreatest) {
     const auto sql = zvcast::sql::user_session_state::UpsertReadSeq(1, "s1", 4);
     EXPECT_NE(sql.find("GREATEST"), std::string::npos);
     EXPECT_NE(sql.find("'s1'"), std::string::npos);
+}
+
+TEST(UserSessionStateSql, ListReadSeqsByUser) {
+    const auto sql = zvcast::sql::user_session_state::ListReadSeqs(9);
+    EXPECT_NE(sql.find("session_id, read_seq"), std::string::npos);
+    EXPECT_NE(sql.find("user_id=9"), std::string::npos);
 }
 

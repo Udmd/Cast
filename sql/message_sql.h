@@ -16,8 +16,8 @@ namespace message {
 
 inline constexpr std::string_view kCols =
     "session_id, msg_seq, sender_id, msg_type, "
-    "content_json, timestamp_ms, client_msg_id";
-inline constexpr size_t kColCount = 7;
+    "content_json, timestamp_ms, client_msg_id, recalled";
+inline constexpr size_t kColCount = 8;
 inline constexpr size_t kMaxInsertRows = 32;
 
 struct InsertRow {
@@ -28,13 +28,15 @@ struct InsertRow {
     std::string content_json;
     int64_t timestamp_ms{0};
     std::string client_msg_id;
+    int recalled{0};
 };
 
 inline std::string ValuesSql(const InsertRow& row) {
-    return fmt::format("({}, {}, {}, {}, {}, {}, {})", SqlQuote(row.session_id),
-                       row.msg_seq, row.sender_id, SqlQuote(row.msg_type),
-                       SqlQuote(row.content_json), row.timestamp_ms,
-                       SqlQuote(row.client_msg_id));
+    return fmt::format("({}, {}, {}, {}, {}, {}, {}, {})",
+                       SqlQuote(row.session_id), row.msg_seq, row.sender_id,
+                       SqlQuote(row.msg_type), SqlQuote(row.content_json),
+                       row.timestamp_ms, SqlQuote(row.client_msg_id),
+                       row.recalled ? 1 : 0);
 }
 
 inline std::string Insert(const InsertRow& row) {
@@ -102,9 +104,32 @@ inline std::string ListAfterBatch(
 
 inline std::string SelectByPk(const std::string& session_id, int64_t msg_seq) {
     return fmt::format(
-        "SELECT content_json, sender_id, client_msg_id FROM message "
+        "SELECT content_json, sender_id, client_msg_id, recalled FROM message "
         "WHERE session_id={} AND msg_seq={} LIMIT 1",
         SqlQuote(session_id), msg_seq);
+}
+
+inline std::string SelectFullByPk(const std::string& session_id,
+                                  int64_t msg_seq) {
+    return fmt::format(
+        "SELECT {} FROM message WHERE session_id={} AND msg_seq={} LIMIT 1",
+        kCols, SqlQuote(session_id), msg_seq);
+}
+
+// 撤回目标：存在则只清原文并置 recalled=1（保留原 sender/type/timestamp）；
+// 不存在（撤回先于原消息落盘）则先插入一条 recalled=1 的墓碑行，之后原消息
+// 到达撞主键时保留该行，最终状态仍为已撤回。
+inline std::string UpsertRecalled(const std::string& session_id, int64_t msg_seq,
+                                  int64_t sender_id,
+                                  const std::string& msg_type,
+                                  int64_t timestamp_ms,
+                                  const std::string& client_msg_id) {
+    const std::string type = msg_type.empty() ? std::string("text") : msg_type;
+    return fmt::format(
+        "INSERT INTO message ({}) VALUES ({}, {}, {}, {}, '', {}, {}, 1) "
+        "ON DUPLICATE KEY UPDATE content_json='', recalled=1",
+        kCols, SqlQuote(session_id), msg_seq, sender_id, SqlQuote(type),
+        timestamp_ms, SqlQuote(client_msg_id));
 }
 
 }  // namespace message

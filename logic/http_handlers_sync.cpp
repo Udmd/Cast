@@ -171,11 +171,52 @@ co::Task<void> HttpApiServer::handleSync(RequestContextPtr ctx) {
 
     SeriesWork* series = request_series(ctx);
 
-    // 1. 已读游标：Redis 读缓存（首次未加载时从 MySQL 读一次并回填）。
+    // 1. 已读游标 + 仅自己删除集合：同一 HASH read:<uid> 一次 Redis 往返读回；
+    // 哪部分首次未加载就各自从 MySQL 回填一次。
     std::unordered_map<std::string, int64_t> reads;
-    auto cached_reads = co_await deps_.redis->GetReadCache(series, user_id);
-    if (cached_reads) {
-        reads = std::move(*cached_reads);
+    RedisStore::HiddenMap hidden;
+    auto cached = co_await deps_.redis->GetSyncCache(series, user_id);
+    if (cached) {
+        reads = std::move(cached->reads);
+        hidden = std::move(cached->hidden);
+        if (!cached->reads_loaded || !cached->hidden_loaded) {
+            // markers 可能单独缺失，下面按需回填。
+            if (!cached->reads_loaded) {
+                auto [rok, db_reads, rerr] =
+                    co_await co::Await<bool,
+                                       std::unordered_map<std::string, int64_t>,
+                                       std::string>([&](auto done) {
+                        deps_.states->ListReadSeqs(series, user_id,
+                                                   std::move(done));
+                    });
+                if (!rok) {
+                    finish_error(ctx, 500,
+                                 fmt::format("list read seqs failed: {}", rerr));
+                    co_return;
+                }
+                reads = std::move(db_reads);
+                co_await deps_.redis->SaveReadCache(series, user_id, reads);
+            }
+            if (!cached->hidden_loaded) {
+                auto [hok, rows, herr] =
+                    co_await co::Await<bool,
+                                       std::vector<std::pair<std::string, int64_t>>,
+                                       std::string>([&](auto done) {
+                        deps_.messages->ListHiddenForUser(series, user_id,
+                                                          std::move(done));
+                    });
+                if (!hok) {
+                    finish_error(ctx, 500,
+                                 fmt::format("load hidden messages failed: {}", herr));
+                    co_return;
+                }
+                hidden.clear();
+                for (const auto& [sid, seq] : rows) {
+                    if (!sid.empty() && seq > 0) hidden[sid].insert(seq);
+                }
+                co_await deps_.redis->SaveHiddenCache(series, user_id, hidden);
+            }
+        }
     } else {
         auto [rok, db_reads, rerr] =
             co_await co::Await<bool, std::unordered_map<std::string, int64_t>,
@@ -189,6 +230,22 @@ co::Task<void> HttpApiServer::handleSync(RequestContextPtr ctx) {
         }
         reads = std::move(db_reads);
         co_await deps_.redis->SaveReadCache(series, user_id, reads);
+        auto [hok, rows, herr] =
+            co_await co::Await<bool,
+                               std::vector<std::pair<std::string, int64_t>>,
+                               std::string>([&](auto done) {
+                deps_.messages->ListHiddenForUser(series, user_id,
+                                                  std::move(done));
+            });
+        if (!hok) {
+            finish_error(ctx, 500,
+                         fmt::format("load hidden messages failed: {}", herr));
+            co_return;
+        }
+        for (const auto& [sid, seq] : rows) {
+            if (!sid.empty() && seq > 0) hidden[sid].insert(seq);
+        }
+        co_await deps_.redis->SaveHiddenCache(series, user_id, hidden);
     }
 
     const int max_msgs =
@@ -371,19 +428,24 @@ co::Task<void> HttpApiServer::handleSync(RequestContextPtr ctx) {
     std::string data_json = "{\"sessions\":[";
     bool first_session = true;
     for (const auto& ch : changed) {
+        const auto hidden_it = hidden.find(ch.session_id);
+        auto is_hidden = [&](int64_t seq) {
+            return hidden_it != hidden.end() && hidden_it->second.count(seq) > 0;
+        };
         std::map<int64_t, std::string> by_seq;
         if (auto it = db_by_session.find(ch.session_id);
             it != db_by_session.end()) {
             for (const auto& m : it->second) {
-                if (m.msg_seq > ch.cursor) {
+                if (m.msg_seq > ch.cursor && !is_hidden(m.msg_seq)) {
                     by_seq.emplace(m.msg_seq, MessageToHttpJson(m));
                 }
             }
         }
         if (auto it = hot_map.find(ch.session_id); it != hot_map.end()) {
             for (const auto& rec : it->second.messages) {
-                if (rec.seq <= ch.cursor) continue;
-                by_seq.emplace(rec.seq, rec.json);
+                if (rec.seq <= ch.cursor || is_hidden(rec.seq)) continue;
+                // 热窗口优先于 MySQL：撤回后的 recalled JSON 覆盖库里的旧原文。
+                by_seq[rec.seq] = rec.json;
             }
         }
 

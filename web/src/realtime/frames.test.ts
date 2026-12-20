@@ -48,6 +48,37 @@ describe('parseFrame', () => {
     ).toEqual({ type: 'read_sync', sessionId: 'single:1:2', readSeq: 7, unread: 0 });
   });
 
+  it('parses recall frames and error codes', () => {
+    expect(
+      parseFrame(
+        '{"type":"recall","session_id":"single:1:2","msg_id":"single:1:2-8","msg_seq":7,"recall_msg_seq":7,"new_msg_seq":8,"from_user_id":1,"create_time":123}',
+      ),
+    ).toMatchObject({
+      type: 'recall',
+      sessionId: 'single:1:2',
+      seq: 8,
+      recallMsgSeq: 7,
+      fromUserId: 1,
+    });
+    expect(
+      parseFrame('{"type":"error","client_msg_id":"c1","code":3003,"message":"recall timeout"}'),
+    ).toEqual({
+      type: 'error',
+      clientMsgId: 'c1',
+      message: 'recall timeout',
+      code: 3003,
+    });
+  });
+
+  it('parses read_receipt and typing frames', () => {
+    expect(
+      parseFrame('{"type":"read_receipt","session_id":"single:1:2","reader":2,"read_seq":7}'),
+    ).toEqual({ type: 'read_receipt', sessionId: 'single:1:2', reader: 2, readSeq: 7 });
+    expect(
+      parseFrame('{"type":"typing","session_id":"single:1:2","from_user_id":1,"to_user_id":2}'),
+    ).toEqual({ type: 'typing', sessionId: 'single:1:2', fromUserId: 1, toUserId: 2 });
+  });
+
   it('derives the session from the peers when msg_id is missing', () => {
     expect(
       parseFrame('{"type":"single_chat","from_user_id":5,"to_user_id":3,"content":"plain"}'),

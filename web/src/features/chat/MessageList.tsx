@@ -14,6 +14,10 @@ interface MessageListProps {
   loadingMore?: boolean;
   onLoadMore?: () => void;
   onRetry?: (item: ChatMessage) => void;
+  onRecall?: (item: ChatMessage) => void;
+  onDelete?: (item: ChatMessage) => void;
+  /** 对方已读游标（已读回执） */
+  peerReadSeq?: number;
   /** 时间线为空时的占位 */
   empty?: ReactNode;
 }
@@ -31,6 +35,9 @@ export function MessageList({
   loadingMore,
   onLoadMore,
   onRetry,
+  onRecall,
+  onDelete,
+  peerReadSeq = 0,
   empty,
 }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -115,6 +122,9 @@ export function MessageList({
                 mine={item.senderId === selfId}
                 name={item.senderId === selfId ? selfName : nameOf(item.senderId)}
                 onRetry={onRetry}
+                onRecall={onRecall}
+                onDelete={onDelete}
+                read={item.seq !== undefined && item.seq <= peerReadSeq}
               />
             </Fragment>
           );
@@ -135,12 +145,25 @@ function MessageRow({
   mine,
   name,
   onRetry,
+  onRecall,
+  onDelete,
+  read,
 }: {
   item: ChatMessage;
   mine: boolean;
   name: string;
   onRetry?: (item: ChatMessage) => void;
+  onRecall?: (item: ChatMessage) => void;
+  onDelete?: (item: ChatMessage) => void;
+  read?: boolean;
 }) {
+  if (item.msgType === 'recall' || item.recalled) {
+    return (
+      <div className="msg-row system" data-testid="message" data-recalled="true">
+        <span className="msg-system">消息已撤回</span>
+      </div>
+    );
+  }
   const detail = [formatMessageTime(item.time), item.seq ? `#${item.seq}` : null]
     .filter(Boolean)
     .join(' · ');
@@ -154,10 +177,25 @@ function MessageRow({
       <div className="msg-body">
         <div className="msg-meta">
           <span>{name}</span>
+          {item.status === 'sent' && item.seq ? (
+            <span className="msg-actions">
+              {mine && onRecall ? (
+                <button type="button" className="msg-action" onClick={() => onRecall(item)}>
+                  撤回
+                </button>
+              ) : null}
+              {onDelete ? (
+                <button type="button" className="msg-action" onClick={() => onDelete(item)}>
+                  删除
+                </button>
+              ) : null}
+            </span>
+          ) : null}
         </div>
         <div className="msg-bubble" title={detail}>
           {item.text}
         </div>
+        {mine && read ? <span className="msg-read">已读</span> : null}
         {item.status === 'sending' ? (
           <span className="msg-status">
             <Loader2 size={12} className="spin" />

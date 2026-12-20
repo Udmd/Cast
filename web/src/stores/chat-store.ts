@@ -10,12 +10,19 @@ interface ChatState {
   live: Record<string, ChatMessage[]>;
   /** 每个会话本地已知的最大 msg_seq，重连时作为 /api/sync 的入参 */
   cursors: Record<string, number>;
+  /** 对方已读回执：每个会话对端已读到的最大 msg_seq */
+  peerReadSeq: Record<string, number>;
+  /** 对方最近一次 typing 事件时间戳（毫秒） */
+  typingAt: Record<string, number>;
   connection: ConnectionState;
   /** 正在查看的会话：收到其他会话的消息时弹出提醒 */
   activeSessionId: string | null;
   upsert: (item: ChatMessage) => void;
   patch: (sessionId: string, key: string, patch: Partial<ChatMessage>) => void;
+  removeSeq: (sessionId: string, seq: number) => void;
   advanceCursor: (sessionId: string, seq: number) => void;
+  setPeerReadSeq: (sessionId: string, seq: number) => void;
+  setTyping: (sessionId: string, at: number) => void;
   setConnection: (state: ConnectionState) => void;
   setActiveSession: (sessionId: string | null) => void;
   reset: () => void;
@@ -24,6 +31,8 @@ interface ChatState {
 const initial = {
   live: {},
   cursors: {},
+  peerReadSeq: {},
+  typingAt: {},
   connection: { status: 'idle', attempt: 0, retryAt: null } as ConnectionState,
   activeSessionId: null,
 };
@@ -60,14 +69,40 @@ export const useChatStore = create<ChatState>()((set) => ({
         },
       };
     }),
+  removeSeq: (sessionId, seq) =>
+    set((state) => {
+      const list = state.live[sessionId];
+      if (!list) return state;
+      return {
+        live: {
+          ...state.live,
+          [sessionId]: list.filter((entry) => entry.seq !== seq),
+        },
+      };
+    }),
   advanceCursor: (sessionId, seq) =>
     set((state) => {
       if (!sessionId || seq <= (state.cursors[sessionId] ?? 0)) return state;
       return { cursors: { ...state.cursors, [sessionId]: seq } };
     }),
+  setPeerReadSeq: (sessionId, seq) =>
+    set((state) => {
+      if (!sessionId || seq <= (state.peerReadSeq[sessionId] ?? 0)) return state;
+      return { peerReadSeq: { ...state.peerReadSeq, [sessionId]: seq } };
+    }),
+  setTyping: (sessionId, at) =>
+    set((state) => ({ typingAt: { ...state.typingAt, [sessionId]: at } })),
   setConnection: (connection) => set({ connection }),
   setActiveSession: (activeSessionId) => set({ activeSessionId }),
-  reset: () => set({ ...initial, live: {}, cursors: {}, connection: { ...initial.connection } }),
+  reset: () =>
+    set({
+      ...initial,
+      live: {},
+      cursors: {},
+      peerReadSeq: {},
+      typingAt: {},
+      connection: { ...initial.connection },
+    }),
 }));
 
 const EMPTY: ChatMessage[] = [];

@@ -93,6 +93,39 @@ co::Task<void> PushHandler::PushOne(SeriesWork* series,
         co_return;
     }
 
+    // read_receipt：只推给对端用户全部连接（不影响 seq / 未读）。
+    if (record->kind() == PUSH_KIND_READ_RECEIPT) {
+        std::vector<int64_t> uids;
+        for (const auto& t : record->targets()) {
+            if (t.user_id() > 0 &&
+                std::find(uids.begin(), uids.end(), t.user_id()) == uids.end()) {
+                uids.push_back(t.user_id());
+            }
+        }
+        for (int64_t uid : uids) {
+            auto comets = co_await redis_.GetUserRoutes(series, uid);
+            if (!comets) {
+                LOG_ERROR("[Push] read route failed uid={} read_receipt sid={}",
+                          uid, record->read_receipt().session_id());
+                continue;
+            }
+            for (const auto& comet_id : *comets) {
+                PushToCometRequest req;
+                req.set_comet_id(comet_id);
+                req.set_kind(PUSH_KIND_READ_RECEIPT);
+                *req.mutable_read_receipt() = record->read_receipt();
+                req.add_targets()->set_user_id(uid);
+                const bool ok = co_await SendWithRetry(series, comet_id, &req);
+                if (!ok) {
+                    LOG_ERROR(
+                        "[Push] drop read_receipt comet={} uid={} sid={}",
+                        comet_id, uid, record->read_receipt().session_id());
+                }
+            }
+        }
+        co_return;
+    }
+
     // 普通消息：按 Comet 聚合 targets。同一 Comet 上的对端 + 发送方其它连接只发
     // 一条 RPC；GetUserRoutes 已把同一用户多条连接所在 Comet 去重。
     struct TargetSpec {

@@ -81,6 +81,7 @@ struct Message {
     std::string msg_type;       // "text" / ...
     std::string content_json;   // 推送/落盘共用的 JSON 正文
     std::string client_msg_id;  // 客户端幂等键，可空
+    bool recalled{false};       // 原消息已撤回：content_json 置空，只保留占位
 };
 
 struct UserSessionState {

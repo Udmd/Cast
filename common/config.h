@@ -50,6 +50,12 @@ struct Config {
     // ---- HTTP ----
     int http_max_concurrency{512};
 
+    // ---- 消息撤回 / 删除 ----
+    int recall_window_sec{120};  // 普通用户可撤回时间窗；管理员不受限
+    // 管理员：逗号分隔 uid / account（也支持登录时写入 Redis admin:<uid>）
+    std::string admin_user_ids;
+    std::string admin_accounts{"admin"};
+
     // ---- /api/sync ----
     // 单个会话一次最多返回的增量条数；超出时 has_more=true，客户端再走 history 翻页。
     int sync_max_messages{100};

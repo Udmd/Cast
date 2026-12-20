@@ -14,6 +14,8 @@ bool ParseUpstreamMessage(const std::string& json_str,
     JsonGetString(d, "type", &parsed.type);
     JsonGetString(d, "client_msg_id", &parsed.client_msg_id);
     JsonGetInt64Loose(d, "to_user_id", &parsed.to_user_id);
+    JsonGetString(d, "session_id", &parsed.session_id);
+    JsonGetInt64Loose(d, "msg_seq", &parsed.msg_seq);
 
     if (parsed.type.empty() && parsed.to_user_id <= 0) return false;
     *meta = std::move(parsed);
@@ -30,12 +32,13 @@ std::string MakeWsAckFrame(const std::string& client_msg_id,
 }
 
 std::string MakeWsErrorFrame(const std::string& client_msg_id,
-                             const std::string& message) {
-    return JsonObj()
-        .Str("client_msg_id", client_msg_id)
+                             const std::string& message, int code) {
+    JsonObj o;
+    o.Str("client_msg_id", client_msg_id)
         .Str("type", "error")
-        .Str("message", message)
-        .Dump();
+        .Str("message", message);
+    if (code > 0) o.I64("code", code);
+    return o.Dump();
 }
 
 }  // namespace zvcast

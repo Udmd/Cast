@@ -1,7 +1,10 @@
 #include "logic_handler.h"
 
 #include <chrono>
+#include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "hot_message.h"
 #include "json_util.h"
@@ -20,6 +23,23 @@ int64_t NowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
+}
+
+std::set<int64_t> ParseAdminIds(const std::string& spec) {
+    std::set<int64_t> ids;
+    std::stringstream ss(spec);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        const auto b = item.find_first_not_of(" \t\r\n");
+        const auto e = item.find_last_not_of(" \t\r\n");
+        if (b == std::string::npos) continue;
+        try {
+            const int64_t id = std::stoll(item.substr(b, e - b + 1));
+            if (id > 0) ids.insert(id);
+        } catch (...) {
+        }
+    }
+    return ids;
 }
 
 // content_json 是浏览器上行的整帧；补上 msg_id / msg_seq / create_time /
@@ -41,7 +61,49 @@ ChatMessage BuildChatMessage(const UpstreamMessageRequest& req,
     return cm;
 }
 
+PushToCometRequest BuildRecord(const UpstreamMessageRequest& req,
+                               const ChatMessage& cm,
+                               const std::string& session_id,
+                               int64_t from_uid, int64_t to_uid) {
+    PushToCometRequest record;
+    record.set_kind(PUSH_KIND_MESSAGE);
+    *record.mutable_message() = cm;
+    // 对端 + 发送方自己的其它连接（from_self=true，Comet 会排除 src_conn_id）。
+    record.add_targets()->set_user_id(to_uid);
+    if (from_uid != to_uid) {
+        auto* self_target = record.add_targets();
+        self_target->set_user_id(from_uid);
+        self_target->set_from_self(true);
+    } else {
+        record.mutable_targets(0)->set_from_self(true);
+    }
+    record.set_scene(SCENE_SINGLE);
+    record.set_to_user_id(to_uid);
+    record.set_src_comet_id(req.comet_id());
+    record.set_src_conn_id(req.conn_id());
+    return record;
+}
+
 }  // namespace
+
+LogicHandler::LogicHandler(RedisStore* redis, KafkaProducer* producer,
+                           MessageDao* messages, const Config& cfg)
+    : redis_(redis),
+      producer_(producer),
+      messages_(messages),
+      recall_window_sec_(cfg.recall_window_sec >= 0 ? cfg.recall_window_sec
+                                                     : 120),
+      admin_user_ids_(ParseAdminIds(cfg.admin_user_ids)),
+      comet_addrs_(ParseCometTargets(cfg.comet_targets)) {
+    // 单机默认部署兼容：logic.conf 没写 comet_targets 时也能把 typing 推到本机 comet-1。
+    if (comet_addrs_.empty()) {
+        comet_addrs_.emplace("comet-1", "127.0.0.1:9205");
+    }
+}
+
+bool LogicHandler::IsAdminUid(int64_t uid) const {
+    return uid > 0 && admin_user_ids_.count(uid) > 0;
+}
 
 co::Task<void> LogicHandler::VerifyToken(SeriesWork* series,
                                          const VerifyTokenRequest* req,
@@ -64,6 +126,24 @@ co::Task<void> LogicHandler::VerifyToken(SeriesWork* series,
 co::Task<void> LogicHandler::SendUpstream(SeriesWork* series,
                                           const UpstreamMessageRequest* req,
                                           UpstreamMessageReply* resp) {
+    if (req->kind() == UPSTREAM_RECALL) {
+        co_await HandleRecall(series, req, resp);
+        co_return;
+    }
+    if (req->kind() == UPSTREAM_DELETE) {
+        co_await HandleDeleteSelf(series, req, resp);
+        co_return;
+    }
+    if (req->kind() == UPSTREAM_TYPING) {
+        co_await HandleTyping(series, req, resp);
+        co_return;
+    }
+    co_await SendChat(series, req, resp);
+}
+
+co::Task<void> LogicHandler::SendChat(SeriesWork* series,
+                                      const UpstreamMessageRequest* req,
+                                      UpstreamMessageReply* resp) {
     // proto 是 int64_t，这里是进入强类型的边界：校验一次，之后只传 UserId。
     const UserId from{req->from_user_id()};
     const UserId to{req->to_user_id()};
@@ -86,22 +166,8 @@ co::Task<void> LogicHandler::SendUpstream(SeriesWork* series,
 
     // 2. 一条 Kafka 记录，Push 组和 Persist 组都读它。key=session_id：同会话同分区，保序。
     ChatMessage cm = BuildChatMessage(*req, session_id, msg_seq);
-    PushToCometRequest record;
-    record.set_kind(PUSH_KIND_MESSAGE);
-    *record.mutable_message() = cm;
-    // 对端 + 发送方自己的其它连接（from_self=true，Comet 会排除 src_conn_id）。
-    record.add_targets()->set_user_id(to.value());
-    if (from.value() != to.value()) {
-        auto* self_target = record.add_targets();
-        self_target->set_user_id(from.value());
-        self_target->set_from_self(true);
-    } else {
-        record.mutable_targets(0)->set_from_self(true);
-    }
-    record.set_scene(SCENE_SINGLE);
-    record.set_to_user_id(to.value());
-    record.set_src_comet_id(req->comet_id());
-    record.set_src_conn_id(req->conn_id());
+    PushToCometRequest record =
+        BuildRecord(*req, cm, session_id, from.value(), to.value());
     std::string payload;
     if (!record.SerializeToString(&payload)) {
         SetError(resp->mutable_error(), 500, "serialize kafka record failed");
@@ -119,7 +185,6 @@ co::Task<void> LogicHandler::SendUpstream(SeriesWork* series,
     }
 
     // 4. 写 Redis 热窗口：ACK 后立刻 /api/sync 或 history 就能读到，不等 Job 落盘。
-    // 写失败不影响 ACK（MySQL 落盘是最终兜底）。
     const std::string hot_json = HotMessageToJson(cm);
     const bool hot_ok = co_await redis_->AddHotMessage(
         series, session_id, msg_seq, hot_json, from.value(), to.value(),
@@ -129,6 +194,255 @@ co::Task<void> LogicHandler::SendUpstream(SeriesWork* series,
     }
 
     *resp->mutable_message() = std::move(cm);
+    SetError(resp->mutable_error(), 0, "ok");
+}
+
+co::Task<void> LogicHandler::HandleRecall(SeriesWork* series,
+                                          const UpstreamMessageRequest* req,
+                                          UpstreamMessageReply* resp) {
+    const UserId from{req->from_user_id()};
+    const std::string session_id = req->session_id();
+    const int64_t target_seq = req->msg_seq();
+    if (!from.valid() || target_seq <= 0 || session_id.empty()) {
+        SetError(resp->mutable_error(), 3001, "message not found");
+        co_return;
+    }
+    const auto peers = ParseSingleSessionPeers(session_id);
+    if (!peers || (from != peers->low && from != peers->high)) {
+        SetError(resp->mutable_error(), 3002,
+                 "not allowed: not a session member");
+        co_return;
+    }
+    const UserId peer{from == peers->low ? peers->high.value()
+                                         : peers->low.value()};
+    const int64_t now_ms = NowMs();
+
+    // 1. 查目标消息：先热窗口（未落盘也可见），再回源 MySQL。
+    Message target;
+    bool found = false;
+    auto hot_json =
+        co_await redis_->GetHotMessageJson(series, session_id, target_seq);
+    if (hot_json) found = HttpMessageJsonToMessage(*hot_json, &target);
+    if (!found && messages_) {
+        auto [f, msg, err] =
+            co_await co::Await<bool, Message, std::string>([&](auto done) {
+                messages_->GetMessageByPk(series, session_id, target_seq,
+                                          std::move(done));
+            });
+        if (f) {
+            target = std::move(msg);
+            found = true;
+        } else if (!err.empty() && err != "message not found") {
+            SetError(resp->mutable_error(), 500,
+                     fmt::format("query message failed: {}", err));
+            co_return;
+        }
+    }
+    if (!found) {
+        SetError(resp->mutable_error(), 3001, "message not found");
+        co_return;
+    }
+    if (target.session_id.empty()) target.session_id = session_id;
+    if (target.msg_id.empty()) {
+        target.msg_id = fmt::format("{}-{}", session_id, target.msg_seq);
+    }
+    if (target.msg_type == "recall") {
+        SetError(resp->mutable_error(), 3004,
+                 "cannot recall a recall control message");
+        co_return;
+    }
+    if (target.recalled) {
+        SetError(resp->mutable_error(), 3004, "message already recalled");
+        co_return;
+    }
+
+    // 2. 权限校验：发送者 + 时间窗；管理员不限制时限（也不限制发送者）。
+    bool is_admin = IsAdminUid(from.value());
+    if (!is_admin) is_admin = co_await redis_->GetAdminFlag(series, from.value());
+    if (!is_admin) {
+        if (target.sender_id != from.value()) {
+            SetError(resp->mutable_error(), 3002,
+                     "not allowed: can only recall your own message");
+            co_return;
+        }
+        // recall_window_sec=0 表示立刻超时（便于测试），负数才视为关闭限制。
+        if (recall_window_sec_ >= 0 &&
+            now_ms - target.timestamp_ms >
+                static_cast<int64_t>(recall_window_sec_) * 1000) {
+            SetError(resp->mutable_error(), 3003,
+                     "recall timeout: message exceeds recall window");
+            co_return;
+        }
+    }
+
+    // 3. 校验通过后才占号：撤回本身是一条控制消息，拿一个新的 msg_seq。
+    const int64_t msg_seq = co_await redis_->IncrSessionSeq(series, session_id);
+    if (msg_seq <= 0) {
+        SetError(resp->mutable_error(), 500, "allocate msg_seq failed");
+        co_return;
+    }
+    const std::string recall_msg_id = fmt::format("{}-{}", session_id, msg_seq);
+    ChatMessage cm;
+    cm.set_msg_id(recall_msg_id);
+    cm.set_session_id(session_id);
+    cm.set_msg_seq(msg_seq);
+    cm.set_sender_id(from.value());
+    cm.set_timestamp_ms(now_ms);
+    cm.set_msg_type(MSG_TYPE_RECALL);
+    cm.set_client_msg_id(req->client_msg_id());
+    cm.set_content_json(BuildRecallContentJson(
+        session_id, recall_msg_id, msg_seq, target_seq, from.value(),
+        peer.value(), now_ms));
+    cm.set_recall_msg_seq(target_seq);
+    cm.set_recall_target_sender_id(target.sender_id);
+    cm.set_recall_target_msg_type(target.msg_type);
+    cm.set_recall_target_timestamp_ms(target.timestamp_ms);
+    cm.set_recall_target_client_msg_id(target.client_msg_id);
+
+    PushToCometRequest record =
+        BuildRecord(*req, cm, session_id, from.value(), peer.value());
+    std::string payload;
+    if (!record.SerializeToString(&payload)) {
+        SetError(resp->mutable_error(), 500, "serialize kafka record failed");
+        co_return;
+    }
+
+    // 4. 热窗口同步替换：原消息清空并置 recalled=1，追加撤回控制消息。
+    // 先更新热窗口再 produce，保证对端一旦收到实时撤回帧或立刻拉历史/同步，
+    // 读路径（热 ∪ MySQL）里原文已经不可见。
+    Message recalled = target;
+    recalled.recalled = true;
+    recalled.content_json.clear();
+    const std::string recalled_json = MessageToHttpJson(recalled);
+    if (!co_await redis_->MarkHotMessageRecalled(series, session_id, target_seq,
+                                                 recalled_json)) {
+        LOG_WARN("MarkHotMessageRecalled failed session={} seq={}", session_id,
+                 target_seq);
+    }
+    if (!co_await redis_->AddHotMessage(series, session_id, msg_seq,
+                                        HotMessageToJson(cm), from.value(),
+                                        peer.value(), now_ms)) {
+        LOG_WARN("AddHotMessage recall failed session={} seq={}", session_id,
+                 msg_seq);
+    }
+
+    // 5. 走正常 Kafka 发号链路（Push 组推实时帧，Persist 组落盘并更新原消息）。
+    const bool sent = co_await co::Await<bool>([&](auto done) {
+        producer_->Produce(series, session_id, payload, std::move(done));
+    });
+    if (!sent) {
+        LOG_ERROR("Kafka produce recall failed session={} seq={}", session_id,
+                  msg_seq);
+        SetError(resp->mutable_error(), 500, "send recall to kafka failed");
+        co_return;
+    }
+
+    *resp->mutable_message() = std::move(cm);
+    SetError(resp->mutable_error(), 0, "ok");
+}
+
+co::Task<void> LogicHandler::HandleDeleteSelf(SeriesWork* series,
+                                              const UpstreamMessageRequest* req,
+                                              UpstreamMessageReply* resp) {
+    const UserId from{req->from_user_id()};
+    const std::string session_id = req->session_id();
+    const int64_t msg_seq = req->msg_seq();
+    if (!from.valid() || msg_seq <= 0 || session_id.empty()) {
+        SetError(resp->mutable_error(), 3001, "message not found");
+        co_return;
+    }
+    const auto peers = ParseSingleSessionPeers(session_id);
+    if (!peers || (from != peers->low && from != peers->high)) {
+        SetError(resp->mutable_error(), 3002,
+                 "not allowed: not a session member");
+        co_return;
+    }
+    if (!messages_) {
+        SetError(resp->mutable_error(), 500, "message store unavailable");
+        co_return;
+    }
+    // 仅自己删除不占号、不写 Kafka，只写 user_message_hidden 与 Redis 缓存。
+    auto [ok, err] = co_await co::Await<bool, std::string>([&](auto done) {
+        messages_->HideForUser(series, from.value(), session_id, msg_seq,
+                               std::move(done));
+    });
+    if (!ok) {
+        SetError(resp->mutable_error(), 500,
+                 fmt::format("delete message failed: {}", err));
+        co_return;
+    }
+    co_await redis_->AddHiddenCache(series, from.value(), session_id, msg_seq);
+    SetError(resp->mutable_error(), 0, "ok");
+}
+
+co::Task<void> LogicHandler::HandleTyping(SeriesWork* series,
+                                          const UpstreamMessageRequest* req,
+                                          UpstreamMessageReply* resp) {
+    const UserId from{req->from_user_id()};
+    if (!from.valid()) {
+        SetError(resp->mutable_error(), 400, "from_user_id must be positive");
+        co_return;
+    }
+    std::string session_id = req->session_id();
+    if (session_id.empty() && req->to_user_id() > 0) {
+        const UserId to{req->to_user_id()};
+        if (!to.valid()) {
+            SetError(resp->mutable_error(), 400, "to_user_id must be positive");
+            co_return;
+        }
+        session_id = MakeSingleSessionId(from, to);
+    }
+    const auto peers = ParseSingleSessionPeers(session_id);
+    if (!peers || (from != peers->low && from != peers->high)) {
+        SetError(resp->mutable_error(), 3002,
+                 "not allowed: not a session member");
+        co_return;
+    }
+    const UserId peer{from == peers->low ? peers->high.value()
+                                         : peers->low.value()};
+    // 服务端节流：同一会话每用户 3 秒最多转发一次（SET NX EX 原子）。
+    const std::string throttle_key =
+        fmt::format("typing:{}:{}", session_id, from.value());
+    const bool acquired =
+        co_await redis_->TryAcquireThrottle(series, throttle_key, 3);
+    if (!acquired) {
+        SetError(resp->mutable_error(), 0, "ok");
+        co_return;
+    }
+
+    // 只查 route:<peer> 做路由，不发号、不写 Kafka、不落盘、不读写 MySQL。
+    auto comets = co_await redis_->GetUserRoutes(series, peer.value());
+    if (!comets || comets->empty()) {
+        SetError(resp->mutable_error(), 0, "ok");
+        co_return;
+    }
+    PushToCometRequest out;
+    out.set_kind(PUSH_KIND_TYPING);
+    out.set_scene(SCENE_SINGLE);
+    out.set_to_user_id(peer.value());
+    out.add_targets()->set_user_id(peer.value());
+    auto* tp = out.mutable_typing();
+    tp->set_from_user_id(from.value());
+    tp->set_to_user_id(peer.value());
+    tp->set_session_id(session_id);
+    tp->set_timestamp_ms(NowMs());
+    for (const auto& comet_id : *comets) {
+        const auto it = comet_addrs_.find(comet_id);
+        if (it == comet_addrs_.end()) {
+            LOG_WARN("typing unknown comet_id={} (not in comet_targets)",
+                     comet_id);
+            continue;
+        }
+        out.set_comet_id(comet_id);
+        const bool ok = co_await co::Await<bool>([&](auto cb) {
+            comet_client_.Send(series, it->second, out, std::move(cb));
+        });
+        if (!ok) {
+            // typing 是易失事件：RPC 失败只丢这一次，不重试、不补发。
+            LOG_WARN("typing push failed comet={} sid={} from={}", comet_id,
+                     session_id, from.value());
+        }
+    }
     SetError(resp->mutable_error(), 0, "ok");
 }
 

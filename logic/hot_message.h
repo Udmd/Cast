@@ -60,7 +60,7 @@ inline std::string ChatMessageToHttpJson(const ChatMessage& msg) {
     out += JsonQuoted(MsgTypeToString(msg.msg_type()));
     out += ",\"content\":";
     out += EmbeddedContent(msg.content_json());
-    out += "}";
+    out += ",\"recalled\":false}";
     return out;
 }
 
@@ -81,12 +81,71 @@ inline std::string MessageToHttpJson(const Message& m) {
     out += JsonQuoted(m.msg_type);
     out += ",\"content\":";
     out += EmbeddedContent(m.content_json);
-    out += "}";
+    out += m.recalled ? ",\"recalled\":true}" : ",\"recalled\":false}";
     return out;
 }
 
 inline std::string HotMessageToJson(const ChatMessage& msg) {
     return ChatMessageToHttpJson(msg);
+}
+
+// 解析热窗口/HTTP Message JSON 的元数据（召回校验与热窗口替换用）。
+// content 不还原为 content_json（调用方不需要原文）。
+inline bool HttpMessageJsonToMessage(const std::string& json, Message* out) {
+    if (!out) return false;
+    JsonDoc d;
+    if (!JsonParse(json, &d) || !d.IsObject()) return false;
+    Message m;
+    JsonGetString(d, "msg_id", &m.msg_id);
+    JsonGetString(d, "session_id", &m.session_id);
+    JsonGetInt64(d, "msg_seq", &m.msg_seq);
+    JsonGetInt64(d, "sender_id", &m.sender_id);
+    JsonGetInt64(d, "timestamp_ms", &m.timestamp_ms);
+    JsonGetString(d, "msg_type", &m.msg_type);
+    JsonGetString(d, "client_msg_id", &m.client_msg_id);
+    const JsonVal recalled = d.Get("recalled");
+    if (recalled.IsBool()) m.recalled = recalled.Dump() == "true";
+    if (m.msg_seq <= 0) return false;
+    if (m.msg_id.empty() && !m.session_id.empty()) {
+        m.msg_id = fmt::format("{}-{}", m.session_id, m.msg_seq);
+    }
+    if (m.msg_type.empty()) m.msg_type = "text";
+    *out = std::move(m);
+    return true;
+}
+
+// 撤回控制消息的 content_json。注意顶层 msg_seq 引用的是“被撤回的原消息”
+// （msg_seq/recall_msg_seq/target_msg_seq 等别名），控制消息自己的新序号在
+// new_msg_seq / control_msg_seq，外层 ChatMessage.msg_seq 仍是新序号。
+inline std::string BuildRecallContentJson(const std::string& session_id,
+                                          const std::string& recall_msg_id,
+                                          int64_t control_seq,
+                                          int64_t target_seq,
+                                          int64_t sender_id, int64_t peer_id,
+                                          int64_t now_ms) {
+    JsonObj o;
+    o.Str("type", "recall")
+        .Str("session_id", session_id)
+        .Str("msg_id", recall_msg_id)
+        .I64("msg_seq", target_seq)
+        .I64("recall_msg_seq", target_seq)
+        .I64("target_msg_seq", target_seq)
+        .I64("recalled_msg_seq", target_seq)
+        .I64("ref_msg_seq", target_seq)
+        .I64("new_msg_seq", control_seq)
+        .I64("control_msg_seq", control_seq)
+        .Str("msg_type", "recall")
+        .I64("from_user_id", sender_id)
+        .I64("sender_id", sender_id)
+        .I64("to_user_id", peer_id)
+        .I64("create_time", now_ms)
+        .I64("timestamp_ms", now_ms);
+    JsonVal inner = JsonVal::Object();
+    JsonPutI64(&inner, "msg_seq", target_seq);
+    JsonPutI64(&inner, "recall_msg_seq", target_seq);
+    JsonPutI64(&inner, "target_msg_seq", target_seq);
+    JsonPutVal(&o.Raw(), "content", std::move(inner));
+    return o.Dump();
 }
 
 }  // namespace zvcast

@@ -371,3 +371,46 @@
     padding: 10px 12px;
   }
 }
+
+.msg-row.system {
+  justify-content: center;
+  padding: 4px 0;
+}
+
+.msg-system {
+  color: var(--text-3);
+  font-size: 12px;
+  background: var(--elevated);
+  border-radius: 999px;
+  padding: 2px 10px;
+}
+
+.msg-actions {
+  display: inline-flex;
+  gap: 6px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.msg-row:hover .msg-actions {
+  opacity: 1;
+}
+
+.msg-action {
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 0;
+}
+
+.msg-action:hover {
+  color: var(--accent);
+}
+
+.msg-read {
+  align-self: flex-end;
+  color: var(--text-3);
+  font-size: 11px;
+}

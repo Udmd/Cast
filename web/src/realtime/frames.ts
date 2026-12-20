@@ -2,13 +2,37 @@ import { extractText, messageKey, singleSessionId, splitMsgId, type ChatMessage 
 
 /* ---------- 上行帧 ---------- */
 
-/** 基础版唯一的上行帧：单聊消息 */
+/** 单聊消息上行帧 */
 export interface SingleChatUp {
   type: 'single_chat';
   to_user_id: number;
   client_msg_id: string;
   content: string;
 }
+
+/** 撤回上行帧：session_id + 被撤回的 msg_seq */
+export interface RecallUp {
+  type: 'recall';
+  session_id: string;
+  msg_seq: number;
+  client_msg_id: string;
+}
+
+/** 仅自己删除上行帧：不占序号 */
+export interface DeleteUp {
+  type: 'delete';
+  session_id: string;
+  msg_seq: number;
+  client_msg_id: string;
+}
+
+/** 正在输入上行帧：不占序号、不落盘、无需 ACK */
+export interface TypingUp {
+  type: 'typing';
+  session_id: string;
+}
+
+export type UpstreamFrame = SingleChatUp | RecallUp | DeleteUp;
 
 /* ---------- 下行帧 ---------- */
 
@@ -22,6 +46,8 @@ export interface ErrorFrame {
   type: 'error';
   clientMsgId?: string;
   message: string;
+  /** 业务错误码（撤回失败 3001/3002/3003/3004 等） */
+  code?: number;
 }
 
 /** 单聊推送：上行原文 + Logic 注入的 msg_id、msg_seq、create_time、from_user_id */
@@ -39,6 +65,36 @@ export interface PushFrame {
   fromSelf?: boolean;
 }
 
+/** 撤回控制消息实时帧 */
+export interface RecallFrame {
+  type: 'recall';
+  sessionId: string;
+  msgId?: string;
+  /** 撤回控制消息自己的序号（新分配的序号） */
+  seq?: number;
+  /** 被撤回的原消息序号 */
+  recallMsgSeq?: number;
+  fromUserId: number;
+  fromSelf?: boolean;
+  time: number;
+}
+
+/** 单聊已读回执：对端已读到 read_seq */
+export interface ReadReceiptFrame {
+  type: 'read_receipt';
+  sessionId: string;
+  reader?: number;
+  readSeq?: number;
+}
+
+/** 对方正在输入（易失事件） */
+export interface TypingFrame {
+  type: 'typing';
+  sessionId: string;
+  fromUserId: number;
+  toUserId?: number;
+}
+
 /** 本人其它端已读游标变化 */
 export interface ReadSyncFrame {
   type: 'read_sync';
@@ -52,7 +108,15 @@ export interface UnknownFrame {
   raw: string;
 }
 
-export type DownFrame = AckFrame | ErrorFrame | PushFrame | ReadSyncFrame | UnknownFrame;
+export type DownFrame =
+  | AckFrame
+  | ErrorFrame
+  | PushFrame
+  | RecallFrame
+  | ReadReceiptFrame
+  | TypingFrame
+  | ReadSyncFrame
+  | UnknownFrame;
 
 /** 推送 → 时间线消息（与本端待确认消息同 key，收到回推即完成合并） */
 export function messageFromPush(frame: PushFrame): ChatMessage {
@@ -97,12 +161,38 @@ export function parseFrame(raw: string): DownFrame {
   switch (data.type) {
     case 'ack':
       return { type: 'ack', clientMsgId: str(data.client_msg_id), msgId: str(data.msg_id) };
-    case 'error':
+    case 'error': {
+      const code = nonNegative(data.code);
       return {
         type: 'error',
         clientMsgId: str(data.client_msg_id),
         message: str(data.message) ?? 'error',
+        ...(code !== undefined ? { code } : {}),
       };
+    }
+    case 'recall':
+      return parseRecall(data, raw);
+    case 'read_receipt': {
+      const sessionId = str(data.session_id);
+      if (!sessionId) return { type: 'unknown', raw };
+      return {
+        type: 'read_receipt',
+        sessionId,
+        reader: num(data.reader) ?? num(data.reader_id),
+        readSeq: nonNegative(data.read_seq),
+      };
+    }
+    case 'typing': {
+      const sessionId = str(data.session_id);
+      const fromUserId = num(data.from_user_id) ?? num(data.sender_id) ?? 0;
+      if (!sessionId) return { type: 'unknown', raw };
+      return {
+        type: 'typing',
+        sessionId,
+        fromUserId,
+        toUserId: num(data.to_user_id),
+      };
+    }
     case 'single_chat':
       return parsePush(data, raw);
     case 'read_sync': {
@@ -140,6 +230,60 @@ function parsePush(data: Record<string, unknown>, raw: string): DownFrame {
     toUserId,
     time: num(data.create_time) ?? num(data.timestamp_ms) ?? Date.now(),
     text: extractText(data.content),
+    ...(data.from_self === true ? { fromSelf: true } : {}),
+  };
+}
+
+function recallTargetOf(data: Record<string, unknown>) {
+  const direct =
+    nonNegative(data.recall_msg_seq) ??
+    nonNegative(data.target_msg_seq) ??
+    nonNegative(data.recalled_msg_seq) ??
+    nonNegative(data.ref_msg_seq) ??
+    nonNegative(data.msg_seq);
+  if (direct !== undefined) return direct;
+  const inner = parseMaybeObject(data.content);
+  if (!inner) return undefined;
+  return (
+    nonNegative(inner.recall_msg_seq) ??
+    nonNegative(inner.target_msg_seq) ??
+    nonNegative(inner.recalled_msg_seq) ??
+    nonNegative(inner.msg_seq)
+  );
+}
+
+function parseMaybeObject(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  if (typeof value !== 'string') return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return typeof parsed === 'object' && parsed !== null
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseRecall(data: Record<string, unknown>, raw: string): DownFrame {
+  const msgId = str(data.msg_id);
+  const fromMsgId = splitMsgId(msgId);
+  let sessionId = str(data.session_id) ?? fromMsgId?.sessionId;
+  const fromUserId = num(data.from_user_id) ?? num(data.sender_id) ?? 0;
+  const toUserId = num(data.to_user_id);
+  if (!sessionId && fromUserId && toUserId) sessionId = singleSessionId(fromUserId, toUserId);
+  const recallMsgSeq = recallTargetOf(data);
+  if (!sessionId || recallMsgSeq === undefined) return { type: 'unknown', raw };
+  return {
+    type: 'recall',
+    sessionId,
+    msgId,
+    seq: nonNegative(data.new_msg_seq) ?? nonNegative(data.control_msg_seq) ?? fromMsgId?.seq,
+    recallMsgSeq,
+    fromUserId,
+    time: num(data.create_time) ?? num(data.timestamp_ms) ?? Date.now(),
     ...(data.from_self === true ? { fromSelf: true } : {}),
   };
 }

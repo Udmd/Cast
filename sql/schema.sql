@@ -44,7 +44,18 @@ CREATE TABLE IF NOT EXISTS `message` (
   `content_json` TEXT NOT NULL,
   `timestamp_ms` BIGINT NOT NULL,        -- 发送时间（毫秒）
   `client_msg_id` VARCHAR(128) NOT NULL DEFAULT '',
+  `recalled` TINYINT NOT NULL DEFAULT 0,  -- 1=已撤回（content_json 置空）
   PRIMARY KEY (`session_id`, `msg_seq`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 仅自己删除：按 (user_id, session_id, msg_seq) 隐藏，不影响对方。
+CREATE TABLE IF NOT EXISTS `user_message_hidden` (
+  `user_id` BIGINT NOT NULL,
+  `session_id` VARCHAR(128) NOT NULL,
+  `msg_seq` BIGINT NOT NULL,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`user_id`, `session_id`, `msg_seq`),
+  KEY `idx_session` (`session_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 用户会话状态表：每个用户在每个会话的已读游标

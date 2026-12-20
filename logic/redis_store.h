@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace zvcast {
@@ -23,6 +24,8 @@ namespace zvcast {
 //   hotmsg:<sid>          STRING  多行 "seq\tMessage JSON"（热窗口，按 seq 升序）
 //   hot:user:<uid>        ZSET    score=最近活跃毫秒，member=session_id（发现热会话）
 //   read:<uid>            HASH    session_id→read_seq 读缓存（含 _loaded 标记）
+//   hidden:<uid>          HASH    "session_id:msg_seq"→1 仅自己删除集合缓存（含 _loaded）
+//   admin:<uid>           STRING  登录时写入的管理员标记
 class RedisStore {
    public:
     struct HotQuery {
@@ -40,6 +43,14 @@ class RedisStore {
     struct HotRange {
         int64_t max_seq{0};
         std::vector<HotMessageJson> messages;  // 降序
+    };
+    using HiddenMap =
+        std::unordered_map<std::string, std::unordered_set<int64_t>>;
+    struct SyncCache {
+        std::unordered_map<std::string, int64_t> reads;
+        HiddenMap hidden;
+        bool reads_loaded{false};
+        bool hidden_loaded{false};
     };
 
     struct Options {
@@ -100,8 +111,11 @@ class RedisStore {
     // 某会话热窗口里的最大 msg_seq（无则 0）。
     co::Task<int64_t> GetHotLatest(SeriesWork* cur, std::string session_id);
 
-    // 已读游标读缓存（HASH read:<uid>，含 _loaded 标记）。首次未加载返回
-    // nullopt，由调用方从 MySQL 读一次后 SaveReadCache。
+    // /api/sync 一次性读 HASH read:<uid>：其中同时存已读游标（_loaded 标记）
+    // 与仅自己删除集合（h:session:seq，_hidden_loaded 标记），只花一次 Redis 往返。
+    co::Task<std::optional<SyncCache>> GetSyncCache(SeriesWork* cur,
+                                                    int64_t user_id);
+    // 已读游标读缓存（兼容旧调用）。首次未加载返回 nullopt。
     co::Task<std::optional<std::unordered_map<std::string, int64_t>>>
     GetReadCache(SeriesWork* cur, int64_t user_id);
     co::Task<bool> SaveReadCache(
@@ -109,6 +123,32 @@ class RedisStore {
         const std::unordered_map<std::string, int64_t>& read_seqs);
     co::Task<bool> SetReadCache(SeriesWork* cur, int64_t user_id,
                                 std::string session_id, int64_t read_seq);
+
+    // 热窗口按 (session_id, msg_seq) 查单条 HTTP Message JSON（撤回校验/替换用）。
+    co::Task<std::optional<std::string>> GetHotMessageJson(
+        SeriesWork* cur, std::string session_id, int64_t msg_seq);
+    // 撤回：替换热窗口里原消息为 recalled JSON；热窗口没有该 seq 时按序插入。
+    co::Task<bool> MarkHotMessageRecalled(SeriesWork* cur,
+                                          std::string session_id,
+                                          int64_t msg_seq,
+                                          std::string recalled_json);
+
+    // 仅自己删除集合缓存（HASH hidden:<uid>，含 _loaded 标记）。
+    co::Task<std::optional<HiddenMap>> GetHiddenCache(SeriesWork* cur,
+                                                       int64_t user_id);
+    co::Task<bool> SaveHiddenCache(SeriesWork* cur, int64_t user_id,
+                                   const HiddenMap& hidden);
+    co::Task<bool> AddHiddenCache(SeriesWork* cur, int64_t user_id,
+                                  std::string session_id, int64_t msg_seq);
+
+    // 管理员标记（登录/注册时按 admin_accounts 写入；Logic 召回时检查）。
+    co::Task<bool> SetAdminFlag(SeriesWork* cur, int64_t user_id);
+    co::Task<bool> GetAdminFlag(SeriesWork* cur, int64_t user_id);
+
+    // SET key 1 NX EX ttl_seconds 的原子节流（typing 每会话每用户 3 秒一次）。
+    // true = 本次拿到配额；false = 被节流或 Redis 出错。
+    co::Task<bool> TryAcquireThrottle(SeriesWork* cur, std::string key,
+                                      int ttl_seconds);
 
    private:
     struct CmdResult {

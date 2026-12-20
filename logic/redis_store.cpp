@@ -45,6 +45,7 @@ std::string SeqKey(const std::string& sid) { return "session:" + sid + ":seq"; }
 std::string HotKey(const std::string& sid) { return "hotmsg:" + sid; }
 std::string HotUserKey(int64_t uid) { return fmt::format("hot:user:{}", uid); }
 std::string ReadCacheKey(int64_t uid) { return fmt::format("read:{}", uid); }
+std::string AdminKey(int64_t uid) { return fmt::format("admin:{}", uid); }
 
 constexpr int64_t kHotMaxSessions = 2048;
 
@@ -109,6 +110,62 @@ if KEYS[3] ~= '' and KEYS[3] ~= KEYS[2] then
   redis.call('ZREMRANGEBYRANK', KEYS[3], 0, -(umax + 1))
 end
 return #lines
+)lua";
+
+// 热窗口撤回替换：KEYS[1]=hotmsg:<sid>，ARGV: 1=seq, 2=recalled JSON, 3=hot_max。
+// 找到同 seq 的行则替换；找不到则按 seq 升序插入。
+constexpr const char* kHotRecallScript = R"lua(
+local key = KEYS[1]
+local seq = tonumber(ARGV[1])
+local msg = ARGV[2]
+local maxn = tonumber(ARGV[3])
+local raw = redis.call('GET', key)
+local lines = {}
+if raw and #raw > 0 then
+  local pos = 1
+  local n = #raw
+  while pos <= n do
+    local nl = string.find(raw, '\n', pos, true)
+    if nl then
+      lines[#lines + 1] = string.sub(raw, pos, nl - 1)
+      pos = nl + 1
+    else
+      lines[#lines + 1] = string.sub(raw, pos)
+      break
+    end
+  end
+end
+local rec = tostring(seq) .. '\t' .. msg
+local found = false
+for i = 1, #lines do
+  local s = tonumber(string.match(lines[i], '^(%d+)\t'))
+  if s == seq then
+    lines[i] = rec
+    found = true
+    break
+  end
+end
+if not found then
+  local insert_at = #lines + 1
+  for i = #lines, 1, -1 do
+    local s = tonumber(string.match(lines[i], '^(%d+)\t'))
+    if s and s < seq then
+      break
+    end
+    insert_at = i
+  end
+  table.insert(lines, insert_at, rec)
+end
+if maxn > 0 and #lines > maxn then
+  local trimmed = {}
+  local first = #lines - maxn + 1
+  for i = first, #lines do
+    trimmed[#trimmed + 1] = lines[i]
+  end
+  lines = trimmed
+end
+redis.call('SET', key, table.concat(lines, '\n'))
+return found and 1 or 2
 )lua";
 
 struct HotRecord {
@@ -413,19 +470,35 @@ co::Task<int64_t> RedisStore::GetHotLatest(SeriesWork* cur,
     co_return records.empty() ? 0 : records.back().seq;
 }
 
-co::Task<std::optional<std::unordered_map<std::string, int64_t>>>
-RedisStore::GetReadCache(SeriesWork* cur, int64_t user_id) {
-    if (user_id <= 0) co_return std::unordered_map<std::string, int64_t>{};
+co::Task<std::optional<RedisStore::SyncCache>> RedisStore::GetSyncCache(
+    SeriesWork* cur, int64_t user_id) {
+    if (user_id <= 0) co_return SyncCache{};
     const Cmd cmd{"HGETALL", {ReadCacheKey(user_id)}};
     const CmdResult r = co_await Exec(cur, &cmd);
     if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
-    bool loaded = false;
-    std::unordered_map<std::string, int64_t> out;
+    SyncCache out;
     for (size_t i = 0; i + 1 < r.reply.size(); i += 2) {
         if (!r.reply[i].is_string() || !r.reply[i + 1].is_string()) continue;
         const std::string field = r.reply[i].data().s;
         if (field == "_loaded") {
-            loaded = true;
+            out.reads_loaded = true;
+            continue;
+        }
+        if (field == "_hidden_loaded") {
+            out.hidden_loaded = true;
+            continue;
+        }
+        if (field.size() > 2 && field[0] == 'h' && field[1] == ':') {
+            const size_t pos = field.rfind(':');
+            if (pos == std::string::npos || pos <= 2) continue;
+            const std::string sid = field.substr(2, pos - 2);
+            int64_t seq = 0;
+            try {
+                seq = std::stoll(field.substr(pos + 1));
+            } catch (...) {
+                continue;
+            }
+            if (seq > 0) out.hidden[sid].insert(seq);
             continue;
         }
         int64_t seq = 0;
@@ -434,10 +507,16 @@ RedisStore::GetReadCache(SeriesWork* cur, int64_t user_id) {
         } catch (...) {
             seq = 0;
         }
-        if (seq > 0) out[field] = seq;
+        if (seq > 0) out.reads[field] = seq;
     }
-    if (!loaded) co_return std::nullopt;
     co_return out;
+}
+
+co::Task<std::optional<std::unordered_map<std::string, int64_t>>>
+RedisStore::GetReadCache(SeriesWork* cur, int64_t user_id) {
+    auto cache = co_await GetSyncCache(cur, user_id);
+    if (!cache || !cache->reads_loaded) co_return std::nullopt;
+    co_return std::move(cache->reads);
 }
 
 co::Task<bool> RedisStore::SaveReadCache(
@@ -467,6 +546,106 @@ co::Task<bool> RedisStore::SetReadCache(SeriesWork* cur, int64_t user_id,
                    std::to_string(read_seq)}};
     const CmdResult r = co_await Exec(cur, &cmd);
     co_return r.ok;
+}
+
+
+co::Task<std::optional<std::string>> RedisStore::GetHotMessageJson(
+    SeriesWork* cur, std::string session_id, int64_t msg_seq) {
+    if (session_id.empty() || msg_seq <= 0) co_return std::nullopt;
+    const Cmd cmd{"GET", {HotKey(session_id)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_string()) co_return std::nullopt;
+    const std::vector<HotRecord> records = ParseHotRecords(r.reply.data().s);
+    for (const auto& rec : records) {
+        if (rec.seq == msg_seq) co_return rec.json;
+    }
+    co_return std::nullopt;
+}
+
+co::Task<bool> RedisStore::MarkHotMessageRecalled(SeriesWork* cur,
+                                                  std::string session_id,
+                                                  int64_t msg_seq,
+                                                  std::string recalled_json) {
+    if (session_id.empty() || msg_seq <= 0) co_return false;
+    const Cmd cmd{"EVAL",
+                  {kHotRecallScript,
+                   "1",
+                   HotKey(session_id),
+                   std::to_string(msg_seq),
+                   std::move(recalled_json),
+                   std::to_string(hot_max_messages_)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok) {
+        LOG_WARN("hot mark recalled failed session={} seq={}", session_id,
+                 msg_seq);
+    }
+    co_return r.ok;
+}
+
+co::Task<std::optional<RedisStore::HiddenMap>> RedisStore::GetHiddenCache(
+    SeriesWork* cur, int64_t user_id) {
+    auto cache = co_await GetSyncCache(cur, user_id);
+    if (!cache || !cache->hidden_loaded) co_return std::nullopt;
+    co_return std::move(cache->hidden);
+}
+
+co::Task<bool> RedisStore::SaveHiddenCache(SeriesWork* cur, int64_t user_id,
+                                           const HiddenMap& hidden) {
+    if (user_id <= 0) co_return false;
+    std::vector<std::string> params;
+    size_t count = 0;
+    for (const auto& [sid, seqs] : hidden) count += seqs.size();
+    params.reserve(count * 2 + 4);
+    params.push_back(ReadCacheKey(user_id));
+    for (const auto& [sid, seqs] : hidden) {
+        for (int64_t seq : seqs) {
+            params.push_back("h:" + sid + ":" + std::to_string(seq));
+            params.push_back("1");
+        }
+    }
+    params.push_back("_hidden_loaded");
+    params.push_back("1");
+    const Cmd cmd{"HSET", std::move(params)};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    co_return r.ok;
+}
+
+co::Task<bool> RedisStore::AddHiddenCache(SeriesWork* cur, int64_t user_id,
+                                          std::string session_id,
+                                          int64_t msg_seq) {
+    if (user_id <= 0 || session_id.empty() || msg_seq <= 0) co_return false;
+    const Cmd cmd{"HSET", {ReadCacheKey(user_id),
+                           "h:" + session_id + ":" + std::to_string(msg_seq),
+                           "1"}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    co_return r.ok;
+}
+
+co::Task<bool> RedisStore::SetAdminFlag(SeriesWork* cur, int64_t user_id) {
+    if (user_id <= 0) co_return false;
+    const Cmd cmd{"SET", {AdminKey(user_id), "1"}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    co_return r.ok;
+}
+
+co::Task<bool> RedisStore::GetAdminFlag(SeriesWork* cur, int64_t user_id) {
+    if (user_id <= 0) co_return false;
+    const Cmd cmd{"GET", {AdminKey(user_id)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_string()) co_return false;
+    co_return r.reply.data().s == "1";
+}
+
+
+co::Task<bool> RedisStore::TryAcquireThrottle(SeriesWork* cur, std::string key,
+                                              int ttl_seconds) {
+    if (key.empty()) co_return false;
+    if (ttl_seconds <= 0) ttl_seconds = 1;
+    const Cmd cmd{"SET", {std::move(key), "1", "NX", "EX",
+                          std::to_string(ttl_seconds)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok) co_return false;
+    co_return r.reply.is_string() && r.reply.data().s == "OK";
 }
 
 }  // namespace zvcast

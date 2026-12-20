@@ -92,6 +92,38 @@ describe('mergeTimeline', () => {
     expect(maxSeq([chat({ seq: 4 }), chat({ seq: 9 }), chat({ status: 'sending' })])).toBe(9);
   });
 
+  it('hides recalled originals and renders recall control as system notice', () => {
+    const original = chat({ key: 'm:a-2', msgId: 'a-2', seq: 2, text: 'secret' });
+    const recall = chat({
+      key: 'm:a-3',
+      msgId: 'a-3',
+      seq: 3,
+      senderId: 1,
+      text: '消息已撤回',
+      msgType: 'recall',
+      recallMsgSeq: 2,
+    });
+    const merged = mergeTimeline([original], [recall]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]).toMatchObject({ msgType: 'recall', text: '消息已撤回' });
+    expect(merged.some((m) => m.text === 'secret')).toBe(false);
+    expect(
+      messageFromHistory(
+        {
+          msg_id: 'single:1:2-2',
+          client_msg_id: 'c1',
+          msg_seq: 2,
+          sender_id: 1,
+          timestamp_ms: 1000,
+          msg_type: 'text',
+          content: '',
+          recalled: true,
+        },
+        'single:1:2',
+      ),
+    ).toMatchObject({ recalled: true, text: '消息已撤回' });
+  });
+
   it('dedupes timeline and upsert by (session_id, msg_seq)', () => {
     const a = chat({ key: 'm:a-2', msgId: 'a-2', seq: 2 });
     const b = chat({ key: 'c:1:cid', clientMsgId: 'cid', msgId: 'a-2', seq: 2 });

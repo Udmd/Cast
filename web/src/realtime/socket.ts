@@ -1,5 +1,5 @@
 import { translateServerMessage } from '../api/errors';
-import { parseFrame, type AckFrame, type DownFrame, type SingleChatUp } from './frames';
+import { parseFrame, type AckFrame, type DownFrame, type TypingUp, type UpstreamFrame } from './frames';
 
 export type ConnectionStatus =
   'idle' | 'connecting' | 'open' | 'reconnecting' | 'unauthorized' | 'stopped';
@@ -115,8 +115,15 @@ export class CometSocket {
     this.connect();
   }
 
-  /** 发送消息帧，在收到对应 ACK 时 resolve；服务端 error 或超时则 reject */
-  sendMessage(frame: SingleChatUp): Promise<AckFrame> {
+  /** 发送易失信号（正在输入），不等 ACK、不占序号 */
+  sendTyping(frame: TypingUp): void {
+    const ws = this.ws;
+    if (!ws || !this.isOpen) return;
+    ws.send(JSON.stringify(frame));
+  }
+
+  /** 发送上行帧（单聊 / 撤回 / 删除），在收到对应 ACK 时 resolve；error/超时 reject */
+  sendMessage(frame: UpstreamFrame): Promise<AckFrame> {
     const ws = this.ws;
     if (!ws || !this.isOpen) {
       return Promise.reject(new SocketError('未连接到消息服务器，请稍候重试'));

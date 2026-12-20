@@ -3,12 +3,16 @@
 // 内部共享辅助（仅供 HttpApiServer 各翻译单元使用）。
 
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "co_task.h"
 #include "json_util.h"
+#include "message_dao.h"
 #include "model.h"
 #include "net/http_server_lite.h"
+#include "redis_store.h"
 
 namespace zvcast {
 namespace detail {
@@ -30,6 +34,11 @@ void finish_json(const RequestContextPtr& ctx, int code,
                  int http_code = 200);
 void finish_error(const RequestContextPtr& ctx, int code,
                   const std::string& message);
+
+// 加载某用户的「仅自己删除」集合（Redis 缓存未加载时从 MySQL 回填一次）。
+co::Task<bool> LoadHiddenMap(RedisStore* redis, MessageDao* messages,
+                             SeriesWork* series, int64_t user_id,
+                             RedisStore::HiddenMap* out);
 
 
 // 直接以 JsonVal 作为 data（不经过字符串 → 再 parse 一遍），大响应热路径用。

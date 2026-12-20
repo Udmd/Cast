@@ -45,6 +45,12 @@ class WsServer {
     // read_sync 帧推给用户在本机的全部连接。
     void PushReadSync(int64_t user_id, const std::string& session_id,
                       int64_t read_seq, int64_t unread);
+    // read_receipt 帧推给对端在本机的全部连接。
+    void PushReadReceipt(int64_t user_id, const std::string& session_id,
+                         int64_t reader, int64_t read_seq);
+    // typing 帧推给目标用户在本机的全部连接。
+    void PushTyping(int64_t user_id, const std::string& session_id,
+                    int64_t from_user_id, int64_t to_user_id);
 
    private:
     struct LoopSlot;

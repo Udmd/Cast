@@ -59,6 +59,11 @@ const serverMessages: [RegExp, string][] = [
   [/^authentication required/, '请先登录'],
   [/^forbidden: not a session member$/, '你不是该会话的成员'],
   [/^logic not available$/, '消息服务暂不可用'],
+  [/^recall timeout/, '超过可撤回时间，无法撤回'],
+  [/^not allowed: can only recall/, '只能撤回自己发送的消息'],
+  [/^message not found$/, '消息不存在或已被删除'],
+  [/^message already recalled$/, '消息已撤回'],
+  [/^cannot recall a recall/, '该消息不支持撤回'],
 ];
 
 export function translateServerMessage(message: string) {
