@@ -149,6 +149,10 @@ Config LoadConfig(const std::string& path) {
         // ---- HTTP / 线程 / 日志 ----
         else if (key == "http_max_concurrency")
             cfg.http_max_concurrency = as_int(cfg.http_max_concurrency);
+        else if (key == "group_max_members")
+            cfg.group_max_members = as_int(cfg.group_max_members);
+        else if (key == "group_member_cache_ms")
+            cfg.group_member_cache_ms = as_int(cfg.group_member_cache_ms);
         else if (key == "recall_window_sec")
             cfg.recall_window_sec = as_int(cfg.recall_window_sec);
         else if (key == "admin_user_ids")
