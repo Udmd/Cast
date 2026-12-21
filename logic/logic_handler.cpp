@@ -232,6 +232,12 @@ co::Task<std::optional<std::vector<int64_t>>> LogicHandler::LoadGroupMembers(
 co::Task<void> LogicHandler::SendGroupChat(SeriesWork* series,
                                            const UpstreamMessageRequest* req,
                                            UpstreamMessageReply* resp) {
+    const auto gp_t0 = std::chrono::steady_clock::now();
+    auto gp_ms = [&]() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - gp_t0)
+            .count();
+    };
     const UserId from{req->from_user_id()};
     int64_t gid = req->group_id();
     if (gid <= 0) {
@@ -251,6 +257,8 @@ co::Task<void> LogicHandler::SendGroupChat(SeriesWork* series,
         SetError(resp->mutable_error(), 5001, "not a member of group");
         co_return;
     }
+    LOG_WARN("gperf logic members gid={} ms={} n={}", gid, gp_ms(),
+             members->size());
     const std::string session_id = MakeGroupSessionId(gid);
     const int64_t msg_seq = co_await redis_->IncrSessionSeq(series, session_id);
     if (msg_seq <= 0) {
@@ -285,6 +293,8 @@ co::Task<void> LogicHandler::SendGroupChat(SeriesWork* series,
         SetError(resp->mutable_error(), 500, "send message to kafka failed");
         co_return;
     }
+    LOG_WARN("gperf logic produced gid={} ms={} n={}", gid, gp_ms(),
+             record.targets_size());
     // 群消息热窗口只写 hotmsg:<sid>，群会话发现靠 group_member 持久表；
     // 不逐个成员写 hot:user，避免 500 人群扇出时产生 500 次额外索引写。
     if (!co_await redis_->AddHotMessage(series, session_id, msg_seq,
@@ -293,6 +303,7 @@ co::Task<void> LogicHandler::SendGroupChat(SeriesWork* series,
         LOG_WARN("AddHotMessage group failed session={} seq={}", session_id,
                  msg_seq);
     }
+    LOG_WARN("gperf logic done gid={} ms={}", gid, gp_ms());
     *resp->mutable_message() = std::move(cm);
     SetError(resp->mutable_error(), 0, "ok");
 }

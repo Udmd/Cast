@@ -1,6 +1,7 @@
 #include "push_handler.h"
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 
 #include "logging.h"
@@ -126,6 +127,12 @@ co::Task<void> PushHandler::PushOne(SeriesWork* series,
         co_return;
     }
 
+    const auto gp_t0 = std::chrono::steady_clock::now();
+    auto gp_ms = [&]() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - gp_t0)
+            .count();
+    };
     // 普通消息：先一次批量取所有 target 的路由（MGET routecomet:<uid>），
     // 再按 Comet 聚合 targets。500 人群只花 1 次 Redis 往返 + 1 条 RPC/Comet。
     struct TargetSpec {
@@ -143,6 +150,8 @@ co::Task<void> PushHandler::PushOne(SeriesWork* series,
         }
     }
     auto routes_opt = co_await redis_.GetUserRoutesBatch(series, target_uids);
+    LOG_WARN("gperf push routes msg={} n={} ms={}", record->message().msg_id(),
+             target_uids.size(), gp_ms());
     if (!routes_opt) {
         LOG_ERROR("[Push] batch read route failed msg={} targets={}",
                   record->message().msg_id(), target_uids.size());
@@ -179,6 +188,8 @@ co::Task<void> PushHandler::PushOne(SeriesWork* series,
             t->set_from_self(spec.from_self);
         }
         const bool ok = co_await SendWithRetry(series, comet_id, &req);
+        LOG_WARN("gperf push rpc comet={} n={} ms={} ok={}", comet_id,
+                 req.targets_size(), gp_ms(), ok);
         if (!ok) {
             // 典型场景：Comet 被 kill -9，route 残留指向它（缺口 G5）。
             LOG_ERROR("[Push] drop push comet={} msg={} targets={}", comet_id,
