@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import type { SingleSession } from '../../api/types';
 import type { ChatMessage } from '../../realtime/messages';
 import { latestChat, sortConversations } from './conversations';
 
-const sessions = [
-  { sessionId: 'single:1:2', peerId: 2, lastSeq: 3 },
-  { sessionId: 'single:1:3', peerId: 3, lastSeq: 1 },
-  { sessionId: 'single:1:4', peerId: 4, lastSeq: 0 },
+const sessions: SingleSession[] = [
+  { sessionId: 'single:1:2', sessionType: 'single', peerId: 2, peerName: 'Bob', lastSeq: 3 },
+  { sessionId: 'single:1:3', sessionType: 'single', peerId: 3, peerName: 'Carol', lastSeq: 1 },
+  { sessionId: 'single:1:4', sessionType: 'single', peerId: 4, peerName: 'Dave', lastSeq: 0 },
 ];
 
 function chat(sessionId: string, time: number): ChatMessage {

@@ -203,6 +203,55 @@ def run(args: argparse.Namespace) -> int:
         {k: sync_entry.get(k) for k in ("latest_seq", "read_seq", "unread", "has_more")},
     )
 
+    # ---- 撤回 / 仅自己删除 ----
+    secret = f"e2e-recall-secret-{int(time.time() * 1000)}"
+    cid3 = f"e2e-rc-{int(time.time() * 1000)}"
+    send_text_msg(wa, bob["user_id"], secret, cid3)
+    msgs, err = wa.recv_until(lambda o: isinstance(o, dict) and o.get("type") in ("ack", "error"))
+    ack3 = next((o for o in msgs if is_type("ack")(o)), None)
+    mid3 = (ack3 or {}).get("msg_id", "")
+    seq3 = int(mid3.rsplit("-", 1)[-1]) if mid3 else 0
+    wb.recv_until(lambda o: isinstance(o, dict) and o.get("msg_id") == mid3)
+    wa.send_text(
+        {"type": "recall", "session_id": sid, "msg_seq": seq3,
+         "client_msg_id": f"e2e-rcall-{int(time.time() * 1000)}"}
+    )
+    msgs, err = wa.recv_until(lambda o: isinstance(o, dict) and o.get("type") in ("ack", "error"))
+    check.ok("ws recall ack", err is None and any(is_type("ack")(o) for o in msgs), (err, msgs))
+    msgs, err = wb.recv_until(is_type("recall"), timeout=3)
+    check.ok(
+        "bob receives recall",
+        err is None and any(is_type("recall")(o) and o.get("recall_msg_seq") == seq3 for o in msgs),
+        (err, msgs),
+    )
+    hm = history(http, bob["token"], sid, limit=100)
+    check.ok(
+        "recalled original text hidden in history",
+        secret not in json.dumps(hm, ensure_ascii=False),
+    )
+
+    del_text = f"e2e-del-self-{int(time.time() * 1000)}"
+    cid4 = f"e2e-del-{int(time.time() * 1000)}"
+    send_text_msg(wa, bob["user_id"], del_text, cid4)
+    msgs, err = wa.recv_until(lambda o: isinstance(o, dict) and o.get("type") in ("ack", "error"))
+    ack4 = next((o for o in msgs if is_type("ack")(o)), None)
+    mid4 = (ack4 or {}).get("msg_id", "")
+    seq4 = int(mid4.rsplit("-", 1)[-1]) if mid4 else 0
+    wb.recv_until(lambda o: isinstance(o, dict) and o.get("msg_id") == mid4)
+    st, body_del = http.post(
+        "/api/session/message_delete", {"session_id": sid, "msg_seq": seq4},
+        headers=bearer(bob["token"]),
+    )
+    hm_bob = history(http, bob["token"], sid, limit=100)
+    hm_alice = history(http, alice["token"], sid, limit=100)
+    check.ok(
+        "delete-self hides only for self",
+        st == 200
+        and not any(m.get("msg_seq") == seq4 for m in hm_bob)
+        and any(m.get("msg_seq") == seq4 for m in hm_alice),
+        body_del,
+    )
+
     for ws in (wa, wb, wb2, wa2):
         ws.close()
     return check.summary()

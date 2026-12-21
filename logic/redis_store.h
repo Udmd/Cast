@@ -81,9 +81,14 @@ class RedisStore {
     // 该用户所有连接所在的 Comet（已去重）。nullopt = Redis 出错。
     co::Task<std::optional<std::vector<std::string>>> GetUserRoutes(
         SeriesWork* cur, int64_t user_id);
+    // 批量取多个用户的路由（单次 MGET 派生 routecomet:<uid>，500 人群扇出用）。
+    co::Task<std::optional<std::unordered_map<int64_t, std::vector<std::string>>>>
+    GetUserRoutesBatch(SeriesWork* cur, std::vector<int64_t> user_ids);
 
     // INCR session:<sid>:seq。<=0 表示失败。
     co::Task<int64_t> IncrSessionSeq(SeriesWork* cur, std::string session_id);
+    // GET session:<sid>:seq（不存在返回 0）。
+    co::Task<int64_t> GetSessionSeq(SeriesWork* cur, std::string session_id);
 
     // 发送成功（Kafka acks=all）后写热窗口：消息 + 双方用户的热会话索引。
     // 失败只影响热读，MySQL 落盘兜底；调用方记录日志后照常 ACK。
@@ -149,6 +154,18 @@ class RedisStore {
     // true = 本次拿到配额；false = 被节流或 Redis 出错。
     co::Task<bool> TryAcquireThrottle(SeriesWork* cur, std::string key,
                                       int ttl_seconds);
+
+    // 撤回计数辅助：special:<sid> ZSET 记录被撤回原消息序号与撤回控制消息序号
+    // （它们不计入未读）；recall:user:<uid> SET 标记该用户有撤回的会话。
+    co::Task<bool> RecordRecallSeqs(SeriesWork* cur, std::string session_id,
+                                    int64_t user1, int64_t user2,
+                                    int64_t target_seq, int64_t control_seq);
+    co::Task<std::optional<std::vector<std::string>>> GetRecallSessions(
+        SeriesWork* cur, int64_t user_id);
+    // 返回 special:<sid> 中 seq > after_seq 的个数；无 key / 出错返回 0。
+    co::Task<int64_t> CountSpecialSeqsAfter(SeriesWork* cur,
+                                            std::string session_id,
+                                            int64_t after_seq);
 
    private:
     struct CmdResult {

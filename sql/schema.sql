@@ -48,6 +48,26 @@ CREATE TABLE IF NOT EXISTS `message` (
   PRIMARY KEY (`session_id`, `msg_seq`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- 群资料与持久成员。type=1 的会话 session_id = group:{gid}，room_id = gid。
+CREATE TABLE IF NOT EXISTS `group_info` (
+  `gid` BIGINT NOT NULL AUTO_INCREMENT,
+  `name` VARCHAR(64) NOT NULL DEFAULT '',
+  `owner_id` BIGINT NOT NULL,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`gid`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- group_member：join_seq 记录入群时会话序号，入群前历史不可见。
+CREATE TABLE IF NOT EXISTS `group_member` (
+  `gid` BIGINT NOT NULL,
+  `user_id` BIGINT NOT NULL,
+  `role` TINYINT NOT NULL DEFAULT 0,       -- 0=member, 1=owner
+  `join_seq` BIGINT NOT NULL DEFAULT 0,    -- 入群时 session:<sid>:seq 水位
+  `joined_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`gid`, `user_id`),
+  KEY `idx_user` (`user_id`, `gid`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- 仅自己删除：按 (user_id, session_id, msg_seq) 隐藏，不影响对方。
 CREATE TABLE IF NOT EXISTS `user_message_hidden` (
   `user_id` BIGINT NOT NULL,

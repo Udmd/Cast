@@ -5,6 +5,7 @@
 #include "http_server.h"
 #include "http_server_internal.h"
 #include "json_util.h"
+#include "logging.h"
 
 namespace zvcast {
 
@@ -96,6 +97,47 @@ co::Task<void> HttpApiServer::handleLogin(RequestContextPtr ctx) {
         co_return;
     }
     co_await IssueToken(ctx, user.id, user.name, user.account);
+}
+
+
+// 查询用户公开信息（用于 Web 显示对方名字）：body {"user_id": 2} 或 {"account":"bob"}
+co::Task<void> HttpApiServer::handleUserInfo(RequestContextPtr ctx) {
+    const int64_t self_id = co_await Authenticate(ctx);
+    if (self_id <= 0) co_return;
+    JsonDoc j;
+    if (!ParseJsonObject(ctx->body, &j)) {
+        finish_error(ctx, 400, "invalid json body");
+        co_return;
+    }
+    int64_t user_id = 0;
+    std::string account;
+    JsonGetInt64Loose(j, "user_id", &user_id);
+    JsonGetString(j, "account", &account);
+    if (user_id <= 0 && account.empty()) {
+        finish_error(ctx, 400, "user_id or account is required");
+        co_return;
+    }
+    SeriesWork* series = request_series(ctx);
+    auto [found, user, err] =
+        co_await co::Await<bool, User, std::string>([&](auto done) {
+            if (user_id > 0) {
+                deps_.users->GetUserById(series, user_id, std::move(done));
+            } else {
+                deps_.users->GetUserByAccount(series, account, std::move(done));
+            }
+        });
+    if (!found) {
+        if (err == "user not found") {
+            finish_error(ctx, 404, "user not found");
+        } else {
+            LOG_WARN("get user info failed: {}", err);
+            finish_error(ctx, 500, fmt::format("query user failed: {}", err));
+        }
+        co_return;
+    }
+    JsonObj data;
+    data.I64("user_id", user.id).Str("name", user.name);
+    finish_json(ctx, 0, "ok", data.Dump());
 }
 
 }  // namespace zvcast

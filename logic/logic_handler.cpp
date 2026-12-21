@@ -1,5 +1,6 @@
 #include "logic_handler.h"
 
+#include <algorithm>
 #include <chrono>
 #include <sstream>
 #include <string>
@@ -87,12 +88,18 @@ PushToCometRequest BuildRecord(const UpstreamMessageRequest& req,
 }  // namespace
 
 LogicHandler::LogicHandler(RedisStore* redis, KafkaProducer* producer,
-                           MessageDao* messages, const Config& cfg)
+                           MessageDao* messages, GroupDao* groups,
+                           GroupCache* group_cache, const Config& cfg)
     : redis_(redis),
       producer_(producer),
       messages_(messages),
+      groups_(groups),
+      group_cache_(group_cache),
       recall_window_sec_(cfg.recall_window_sec >= 0 ? cfg.recall_window_sec
                                                      : 120),
+      group_cache_ttl_ms_(cfg.group_member_cache_ms > 0
+                              ? std::min(cfg.group_member_cache_ms, 1000)
+                              : 1000),
       admin_user_ids_(ParseAdminIds(cfg.admin_user_ids)),
       comet_addrs_(ParseCometTargets(cfg.comet_targets)) {
     // 单机默认部署兼容：logic.conf 没写 comet_targets 时也能把 typing 推到本机 comet-1。
@@ -136,6 +143,11 @@ co::Task<void> LogicHandler::SendUpstream(SeriesWork* series,
     }
     if (req->kind() == UPSTREAM_TYPING) {
         co_await HandleTyping(series, req, resp);
+        co_return;
+    }
+    if (req->scene() == SCENE_GROUP || req->group_id() > 0 ||
+        ParseGroupSessionId(req->session_id()).has_value()) {
+        co_await SendGroupChat(series, req, resp);
         co_return;
     }
     co_await SendChat(series, req, resp);
@@ -193,6 +205,94 @@ co::Task<void> LogicHandler::SendChat(SeriesWork* series,
         LOG_WARN("AddHotMessage failed session={} seq={}", session_id, msg_seq);
     }
 
+    *resp->mutable_message() = std::move(cm);
+    SetError(resp->mutable_error(), 0, "ok");
+}
+
+co::Task<std::optional<std::vector<int64_t>>> LogicHandler::LoadGroupMembers(
+    SeriesWork* series, int64_t gid) {
+    if (gid <= 0) co_return std::nullopt;
+    if (group_cache_) {
+        if (auto cached = group_cache_->GetFresh(gid)) co_return cached;
+    }
+    if (!groups_) co_return std::nullopt;
+    auto [ok, ids, err] =
+        co_await co::Await<bool, std::vector<int64_t>, std::string>(
+            [&](auto done) {
+                groups_->ListMemberIds(series, gid, std::move(done));
+            });
+    if (!ok) {
+        LOG_WARN("ListMemberIds failed gid={} err={}", gid, err);
+        co_return std::nullopt;
+    }
+    if (group_cache_) group_cache_->Put(gid, ids, group_cache_ttl_ms_);
+    co_return ids;
+}
+
+co::Task<void> LogicHandler::SendGroupChat(SeriesWork* series,
+                                           const UpstreamMessageRequest* req,
+                                           UpstreamMessageReply* resp) {
+    const UserId from{req->from_user_id()};
+    int64_t gid = req->group_id();
+    if (gid <= 0) {
+        if (auto parsed = ParseGroupSessionId(req->session_id())) gid = *parsed;
+    }
+    if (!from.valid() || gid <= 0) {
+        SetError(resp->mutable_error(), 5001, "group not found or invalid");
+        co_return;
+    }
+    auto members = co_await LoadGroupMembers(series, gid);
+    if (!members) {
+        SetError(resp->mutable_error(), 5001, "group not found");
+        co_return;
+    }
+    if (std::find(members->begin(), members->end(), from.value()) ==
+        members->end()) {
+        SetError(resp->mutable_error(), 5001, "not a member of group");
+        co_return;
+    }
+    const std::string session_id = MakeGroupSessionId(gid);
+    const int64_t msg_seq = co_await redis_->IncrSessionSeq(series, session_id);
+    if (msg_seq <= 0) {
+        SetError(resp->mutable_error(), 500, "allocate msg_seq failed");
+        co_return;
+    }
+    ChatMessage cm = BuildChatMessage(*req, session_id, msg_seq);
+    PushToCometRequest record;
+    record.set_kind(PUSH_KIND_MESSAGE);
+    *record.mutable_message() = cm;
+    record.set_scene(SCENE_GROUP);
+    record.set_to_user_id(0);
+    record.set_src_comet_id(req->comet_id());
+    record.set_src_conn_id(req->conn_id());
+    for (int64_t uid : *members) {
+        if (uid <= 0) continue;
+        auto* target = record.add_targets();
+        target->set_user_id(uid);
+        if (uid == from.value()) target->set_from_self(true);
+    }
+    std::string payload;
+    if (!record.SerializeToString(&payload)) {
+        SetError(resp->mutable_error(), 500, "serialize kafka record failed");
+        co_return;
+    }
+    const bool sent = co_await co::Await<bool>([&](auto done) {
+        producer_->Produce(series, session_id, payload, std::move(done));
+    });
+    if (!sent) {
+        LOG_ERROR("Kafka produce group failed session={} seq={}", session_id,
+                  msg_seq);
+        SetError(resp->mutable_error(), 500, "send message to kafka failed");
+        co_return;
+    }
+    // 群消息热窗口只写 hotmsg:<sid>，群会话发现靠 group_member 持久表；
+    // 不逐个成员写 hot:user，避免 500 人群扇出时产生 500 次额外索引写。
+    if (!co_await redis_->AddHotMessage(series, session_id, msg_seq,
+                                        HotMessageToJson(cm), from.value(), 0,
+                                        cm.timestamp_ms())) {
+        LOG_WARN("AddHotMessage group failed session={} seq={}", session_id,
+                 msg_seq);
+    }
     *resp->mutable_message() = std::move(cm);
     SetError(resp->mutable_error(), 0, "ok");
 }
@@ -325,6 +425,9 @@ co::Task<void> LogicHandler::HandleRecall(SeriesWork* series,
         LOG_WARN("AddHotMessage recall failed session={} seq={}", session_id,
                  msg_seq);
     }
+    // 登记原消息序号 + 控制消息序号：它们都不计入未读（撤回后对端未读 -1）。
+    co_await redis_->RecordRecallSeqs(series, session_id, from.value(),
+                                      peer.value(), target_seq, msg_seq);
 
     // 5. 走正常 Kafka 发号链路（Push 组推实时帧，Persist 组落盘并更新原消息）。
     const bool sent = co_await co::Await<bool>([&](auto done) {
@@ -351,11 +454,21 @@ co::Task<void> LogicHandler::HandleDeleteSelf(SeriesWork* series,
         SetError(resp->mutable_error(), 3001, "message not found");
         co_return;
     }
-    const auto peers = ParseSingleSessionPeers(session_id);
-    if (!peers || (from != peers->low && from != peers->high)) {
-        SetError(resp->mutable_error(), 3002,
-                 "not allowed: not a session member");
-        co_return;
+    if (const auto gid = ParseGroupSessionId(session_id)) {
+        auto members = co_await LoadGroupMembers(series, *gid);
+        if (!members ||
+            std::find(members->begin(), members->end(), from.value()) ==
+                members->end()) {
+            SetError(resp->mutable_error(), 5001, "not a member of group");
+            co_return;
+        }
+    } else {
+        const auto peers = ParseSingleSessionPeers(session_id);
+        if (!peers || (from != peers->low && from != peers->high)) {
+            SetError(resp->mutable_error(), 3002,
+                     "not allowed: not a session member");
+            co_return;
+        }
     }
     if (!messages_) {
         SetError(resp->mutable_error(), 500, "message store unavailable");

@@ -3,6 +3,7 @@
 #include <string>
 
 #include "config.h"
+#include "group_dao.h"
 #include "http_server.h"
 #include "kafka_producer.h"
 #include "logging.h"
@@ -111,9 +112,12 @@ int RunLogic(const Config& cfg) {
     SessionDao session_dao(mysql_url);
     MessageDao message_dao(mysql_url);
     UserSessionStateDao state_dao(mysql_url);
+    GroupDao group_dao(mysql_url);
+    GroupCache group_cache;
 
     // RPC 与 HTTP 共用同一套 Redis / Kafka / DAO；Logic 进程本身无状态。
-    LogicSrpcService rpc(&redis, &producer, &message_dao, cfg);
+    LogicSrpcService rpc(&redis, &producer, &message_dao, &group_dao,
+                         &group_cache, cfg);
     if (!rpc.Start(cfg.listen_addr, cfg.listen_port)) {
         LOG_ERROR("Failed to start Logic srpc server");
         return 1;
@@ -121,7 +125,8 @@ int RunLogic(const Config& cfg) {
 
     HttpApiServer http(
         static_cast<uint16_t>(cfg.http_port),
-        {&redis, &user_dao, &session_dao, &message_dao, &state_dao, &producer},
+        {&redis, &user_dao, &session_dao, &message_dao, &state_dao, &producer,
+         &group_dao, &group_cache},
         cfg);
     InstallSignalHandler();
     if (!http.start()) {

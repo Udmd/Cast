@@ -14,6 +14,8 @@ interface ChatState {
   peerReadSeq: Record<string, number>;
   /** 对方最近一次 typing 事件时间戳（毫秒） */
   typingAt: Record<string, number>;
+  /** uid → 展示名缓存（会话列表 / 用户信息接口填充） */
+  names: Record<number, string>;
   connection: ConnectionState;
   /** 正在查看的会话：收到其他会话的消息时弹出提醒 */
   activeSessionId: string | null;
@@ -23,6 +25,7 @@ interface ChatState {
   advanceCursor: (sessionId: string, seq: number) => void;
   setPeerReadSeq: (sessionId: string, seq: number) => void;
   setTyping: (sessionId: string, at: number) => void;
+  rememberName: (userId: number, name: string) => void;
   setConnection: (state: ConnectionState) => void;
   setActiveSession: (sessionId: string | null) => void;
   reset: () => void;
@@ -33,6 +36,7 @@ const initial = {
   cursors: {},
   peerReadSeq: {},
   typingAt: {},
+  names: {},
   connection: { status: 'idle', attempt: 0, retryAt: null } as ConnectionState,
   activeSessionId: null,
 };
@@ -92,6 +96,11 @@ export const useChatStore = create<ChatState>()((set) => ({
     }),
   setTyping: (sessionId, at) =>
     set((state) => ({ typingAt: { ...state.typingAt, [sessionId]: at } })),
+  rememberName: (userId, name) =>
+    set((state) => {
+      if (userId <= 0 || !name || state.names[userId] === name) return state;
+      return { names: { ...state.names, [userId]: name } };
+    }),
   setConnection: (connection) => set({ connection }),
   setActiveSession: (activeSessionId) => set({ activeSessionId }),
   reset: () =>
@@ -101,6 +110,7 @@ export const useChatStore = create<ChatState>()((set) => ({
       cursors: {},
       peerReadSeq: {},
       typingAt: {},
+      names: {},
       connection: { ...initial.connection },
     }),
 }));

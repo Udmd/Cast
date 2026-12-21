@@ -126,23 +126,35 @@ co::Task<void> PushHandler::PushOne(SeriesWork* series,
         co_return;
     }
 
-    // 普通消息：按 Comet 聚合 targets。同一 Comet 上的对端 + 发送方其它连接只发
-    // 一条 RPC；GetUserRoutes 已把同一用户多条连接所在 Comet 去重。
+    // 普通消息：先一次批量取所有 target 的路由（MGET routecomet:<uid>），
+    // 再按 Comet 聚合 targets。500 人群只花 1 次 Redis 往返 + 1 条 RPC/Comet。
     struct TargetSpec {
         int64_t uid;
         bool from_self;
     };
+    std::vector<int64_t> target_uids;
+    target_uids.reserve(record->targets_size());
+    for (const auto& target : record->targets()) {
+        const int64_t uid = target.user_id();
+        if (uid > 0 &&
+            std::find(target_uids.begin(), target_uids.end(), uid) ==
+                target_uids.end()) {
+            target_uids.push_back(uid);
+        }
+    }
+    auto routes_opt = co_await redis_.GetUserRoutesBatch(series, target_uids);
+    if (!routes_opt) {
+        LOG_ERROR("[Push] batch read route failed msg={} targets={}",
+                  record->message().msg_id(), target_uids.size());
+        co_return;
+    }
     std::map<std::string, std::vector<TargetSpec>> by_comet;
     for (const auto& target : record->targets()) {
         const int64_t uid = target.user_id();
         if (uid <= 0) continue;
-        auto comets = co_await redis_.GetUserRoutes(series, uid);
-        if (!comets) {
-            LOG_ERROR("[Push] read route failed uid={} msg={}", uid,
-                      record->message().msg_id());
-            continue;
-        }
-        for (const auto& comet_id : *comets) {
+        const auto rit = routes_opt->find(uid);
+        if (rit == routes_opt->end()) continue;
+        for (const auto& comet_id : rit->second) {
             auto& specs = by_comet[comet_id];
             const bool exists = std::any_of(
                 specs.begin(), specs.end(), [&](const TargetSpec& s) {

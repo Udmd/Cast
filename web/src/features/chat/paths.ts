@@ -5,6 +5,10 @@ export function userChatPath(peerId: number) {
   return `/chat/user/${peerId}`;
 }
 
+export function groupChatPath(groupId: number) {
+  return `/chat/group/${groupId}`;
+}
+
 export const ID_PATTERN = /^[1-9]\d{0,15}$/;
 
 /** 路由参数 → 正整数 ID；非法时返回 null */

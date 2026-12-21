@@ -10,7 +10,8 @@ Session SessionFromRow(const std::vector<protocol::MySQLCell>& row) {
     Session session;
     if (row.size() >= 6) {
         session.id = CellStr(row[0]);
-        session.type = SessionType::kSingle;  // 基础版只有 type=0
+        session.type =
+            CellI64(row[1]) == 1 ? SessionType::kGroup : SessionType::kSingle;
         session.user1_id = CellI64(row[2]);
         session.user2_id = CellI64(row[3]);
         session.room_id = CellI64(row[4]);

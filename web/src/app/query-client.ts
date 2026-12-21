@@ -26,4 +26,7 @@ export const queryKeys = {
   singleSessions: ['sessions', 'single'] as const,
   unread: (sessionId: string) => ['sessions', 'unread', sessionId] as const,
   history: (sessionId: string) => ['history', sessionId] as const,
+  user: (userId: number) => ['user', userId] as const,
+  groupInfo: (groupId: number) => ['group', groupId, 'info'] as const,
+  groupMembers: (groupId: number) => ['group', groupId, 'members'] as const,
 };

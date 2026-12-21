@@ -68,6 +68,7 @@ export const router = createBrowserRouter([
           { index: true, element: <Navigate to={HOME_PATH} replace /> },
           lazyRoute('/chat', <MessagesPage />),
           lazyRoute('/chat/user/:peerId', <MessagesPage />),
+          lazyRoute('/chat/group/:groupId', <MessagesPage />),
         ],
       },
     ],

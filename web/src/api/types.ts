@@ -15,7 +15,13 @@ export interface RawLogin {
 
 export interface RawSingleSession {
   session_id: string;
+  session_type?: string;
+  type?: string;
   peer_user_id: number;
+  peer_name?: string;
+  group_id?: number;
+  group_name?: string;
+  join_seq?: number;
   last_msg_seq: number;
 }
 
@@ -54,6 +60,9 @@ export interface Session {
 
 export interface SingleSession {
   sessionId: string;
+  sessionType: 'single' | 'group';
   peerId: number;
+  peerName: string;
+  groupId?: number;
   lastSeq: number;
 }

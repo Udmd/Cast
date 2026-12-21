@@ -16,6 +16,7 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -127,6 +128,7 @@ bool ParseSyncCursors(const std::string& body, int64_t user_id,
 struct SyncCandidate {
     int64_t persisted{0};
     int64_t read_seq{0};
+    int64_t join_seq{0};  // 群聊入群水位：更早历史不可见
 };
 
 struct SyncChanged {
@@ -135,6 +137,7 @@ struct SyncChanged {
     int64_t persisted{0};
     int64_t read_seq{0};
     int64_t latest{0};
+    int64_t join_seq{0};
 };
 
 // 热窗口是否已经完整覆盖需要的增量（从而免掉 MySQL 回源）。
@@ -297,6 +300,36 @@ co::Task<void> HttpApiServer::handleSync(RequestContextPtr ctx) {
         }
     }
 
+    // 群会话：持久成员关系保证离线成员也能在同步里发现群；join_seq 限制可见历史。
+    if (deps_.groups) {
+        auto [gok, groups, gerr] =
+            co_await co::Await<bool, std::vector<UserGroupInfo>, std::string>(
+                [&](auto done) {
+                    deps_.groups->ListUserGroups(series, user_id,
+                                                 std::move(done));
+                });
+        if (!gok) {
+            finish_error(ctx, 500,
+                         fmt::format("list user groups failed: {}", gerr));
+            co_return;
+        }
+        for (const auto& g : groups) {
+            if (g.gid <= 0) continue;
+            const std::string sid = MakeGroupSessionId(g.gid);
+            int64_t read = 0;
+            if (auto it = reads.find(sid); it != reads.end()) read = it->second;
+            auto it = candidates.find(sid);
+            if (it == candidates.end()) {
+                candidates[sid] = SyncCandidate{g.last_msg_seq, read, g.join_seq};
+            } else {
+                it->second.persisted =
+                    std::max(it->second.persisted, g.last_msg_seq);
+                it->second.read_seq = read;
+                it->second.join_seq = g.join_seq;
+            }
+        }
+    }
+
     bool did_mysql_sessions = false;
     {
         bool need_mysql = hot_sids.empty();
@@ -327,6 +360,8 @@ co::Task<void> HttpApiServer::handleSync(RequestContextPtr ctx) {
             if (auto it = cursors.find(sid); it != cursors.end()) {
                 cursor = it->second;
             }
+            // 群聊入群前历史不可见：从 max(本地 cursor, join_seq) 之后开始拉。
+            cursor = std::max(cursor, c.join_seq);
             qs.push_back({sid, cursor});
         }
         return qs;
@@ -381,9 +416,11 @@ co::Task<void> HttpApiServer::handleSync(RequestContextPtr ctx) {
         if (auto it = hot_map.find(sid); it != hot_map.end()) {
             hot_max = it->second.max_seq;
         }
+        const int64_t effective_cursor = std::max(cursor, c.join_seq);
         const int64_t latest = std::max(c.persisted, hot_max);
-        if (latest <= cursor) continue;
-        changed.push_back({sid, cursor, c.persisted, c.read_seq, latest});
+        if (latest <= effective_cursor) continue;
+        changed.push_back(
+            {sid, effective_cursor, c.persisted, c.read_seq, latest, c.join_seq});
     }
 
     // 5. 只对「热窗口没有完整覆盖」的会话查 MySQL（单条 UNION ALL）。
@@ -423,6 +460,16 @@ co::Task<void> HttpApiServer::handleSync(RequestContextPtr ctx) {
         db_by_session[m.session_id].push_back(std::move(m));
     }
 
+    // 有撤回的会话：未读需扣除被撤回原消息与撤回控制消息（它们不占未读）。
+    std::unordered_set<std::string> recall_sessions;
+    if (!changed.empty()) {
+        auto recall_opt =
+            co_await deps_.redis->GetRecallSessions(series, user_id);
+        if (recall_opt) {
+            recall_sessions.insert(recall_opt->begin(), recall_opt->end());
+        }
+    }
+
     // 6. 合并热窗口 ∪ MySQL，按 msg_seq 升序返回最新至多 N 条。
     // 直接拼响应 JSON：热记录与 DB 消息都已序列化为 Message JSON，避免二次 parse。
     std::string data_json = "{\"sessions\":[";
@@ -458,8 +505,14 @@ co::Task<void> HttpApiServer::handleSync(RequestContextPtr ctx) {
                           ordered.begin() +
                               (static_cast<int>(ordered.size()) - max_msgs));
         }
-        const int64_t unread =
-            ch.latest > ch.read_seq ? ch.latest - ch.read_seq : 0;
+        const int64_t effective_read = std::max(ch.read_seq, ch.join_seq);
+        int64_t unread =
+            ch.latest > effective_read ? ch.latest - effective_read : 0;
+        if (recall_sessions.count(ch.session_id)) {
+            const int64_t special = co_await deps_.redis->CountSpecialSeqsAfter(
+                series, ch.session_id, effective_read);
+            if (special > 0) unread = std::max<int64_t>(0, unread - special);
+        }
 
         if (!first_session) data_json += ",";
         first_session = false;

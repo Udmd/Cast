@@ -2,6 +2,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "fmt.h"
 #include "wf_mysql.h"
@@ -25,6 +26,22 @@ inline std::string Insert(const std::string& account, const std::string& name,
 inline std::string SelectByAccount(const std::string& account) {
     return fmt::format("SELECT {} FROM user WHERE account = {} LIMIT 1",
                        kSelectCols, SqlQuote(account));
+}
+
+inline std::string SelectById(int64_t user_id) {
+    return fmt::format("SELECT {} FROM user WHERE id = {} LIMIT 1",
+                       kSelectCols, user_id);
+}
+
+// 批量取用户名（私聊会话列表一次查完，避免逐会话 N+1）。
+inline std::string SelectNamesByIds(const std::vector<int64_t>& ids) {
+    if (ids.empty()) return {};
+    std::string list;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (i > 0) list += ", ";
+        list += std::to_string(ids[i]);
+    }
+    return fmt::format("SELECT id, name FROM user WHERE id IN ({})", list);
 }
 
 }  // namespace user

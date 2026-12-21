@@ -143,6 +143,7 @@ using detail::finish_json;
 HttpApiServer::HttpApiServer(uint16_t port, Deps deps, const Config& config)
     : deps_(deps),
       sync_max_messages_(config.sync_max_messages > 0 ? config.sync_max_messages : 100),
+      group_max_members_(config.group_max_members > 0 ? config.group_max_members : 500),
       server_(port, "logic_http_server") {
     {
         std::stringstream ss(config.admin_user_ids);
@@ -202,6 +203,18 @@ void HttpApiServer::onRequest(const RequestContextPtr& ctx) {
         {"/api/message/delete_self", &HttpApiServer::handleDeleteMessage},
         {"/api/session/message/delete", &HttpApiServer::handleDeleteMessage},
         {"/api/session/delete", &HttpApiServer::handleDeleteMessage},
+        {"/api/user/info", &HttpApiServer::handleUserInfo},
+        {"/api/user/profile", &HttpApiServer::handleUserInfo},
+        {"/api/group/create", &HttpApiServer::handleGroupCreate},
+        {"/api/group/invite", &HttpApiServer::handleGroupInvite},
+        {"/api/group/add_members", &HttpApiServer::handleGroupInvite},
+        {"/api/group/remove_member", &HttpApiServer::handleGroupRemoveMember},
+        {"/api/group/remove", &HttpApiServer::handleGroupRemoveMember},
+        {"/api/group/leave", &HttpApiServer::handleGroupLeave},
+        {"/api/group/disband", &HttpApiServer::handleGroupDisband},
+        {"/api/group/info", &HttpApiServer::handleGroupInfo},
+        {"/api/group/members", &HttpApiServer::handleGroupMembers},
+        {"/api/group/member_list", &HttpApiServer::handleGroupMembers},
     };
     const auto it = kRoutes.find(ctx->path);
     if (it == kRoutes.end()) {
@@ -248,6 +261,47 @@ bool HttpApiServer::CheckSessionAccess(const RequestContextPtr& ctx,
         return false;
     }
     return true;
+}
+
+co::Task<bool> HttpApiServer::CheckSessionAccessEx(RequestContextPtr ctx,
+                                                   int64_t user_id,
+                                                   const std::string& session_id,
+                                                   int64_t* join_seq) {
+    if (join_seq) *join_seq = 0;
+    if (const auto gid = ParseGroupSessionId(session_id)) {
+        if (!deps_.groups) {
+            finish_error(ctx, 500, "group store unavailable");
+            co_return false;
+        }
+        auto [ok, found, member, err] =
+            co_await co::Await<bool, bool, GroupMemberState, std::string>(
+                [&](auto done) {
+                    deps_.groups->GetMember(request_series(ctx), *gid, user_id,
+                                            std::move(done));
+                });
+        if (!ok) {
+            finish_error(ctx, 500,
+                         fmt::format("query group member failed: {}", err));
+            co_return false;
+        }
+        if (!found) {
+            finish_error(ctx, 403, "forbidden: not a group member");
+            co_return false;
+        }
+        if (join_seq) *join_seq = member.join_seq;
+        co_return true;
+    }
+    const auto peers = ParseSingleSessionPeers(session_id);
+    if (!peers) {
+        finish_error(ctx, 400, "invalid session_id format");
+        co_return false;
+    }
+    const UserId self{user_id};
+    if (self != peers->low && self != peers->high) {
+        finish_error(ctx, 403, "forbidden: not a session member");
+        co_return false;
+    }
+    co_return true;
 }
 
 co::Task<void> HttpApiServer::IssueToken(RequestContextPtr ctx, int64_t user_id,

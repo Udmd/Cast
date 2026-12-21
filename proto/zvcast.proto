@@ -19,6 +19,7 @@ enum Scene {
   SCENE_UNSPECIFIED = 0;
   SCENE_SINGLE = 1;     // 单聊。session_id = single:{min_uid}:{max_uid}
   reserved 2, 3;
+  SCENE_GROUP = 4;      // 群聊。session_id = group:{gid}
 }
 
 // ChatMessage.msg_type。WS 帧 type 是另一套字符串，到 Logic 后落到这里。
@@ -86,8 +87,9 @@ message UpstreamMessageRequest {
   string comet_id = 9;         // 来源 Comet（基础版只用于日志）
   string conn_id = 10;
   UpstreamKind kind = 11;
-  string session_id = 12;      // recall / delete 的目标会话
+  string session_id = 12;      // recall / delete / group 的目标会话
   int64 msg_seq = 13;          // recall / delete 的目标消息序号
+  int64 group_id = 14;         // SCENE_GROUP 群 id
 }
 
 message UpstreamMessageReply {

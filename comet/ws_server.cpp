@@ -327,17 +327,28 @@ void WsServer::HandleText(ConnToken token, int64_t user_id,
         SendText(token, MakeWsErrorFrame("", "invalid message format"));
         return;
     }
-    const bool is_chat = meta.type == "single_chat";
+    const bool is_group =
+        meta.type == "group_chat" ||
+        (meta.type == "single_chat" &&
+         (meta.group_id > 0 || meta.session_id.starts_with("group:")));
+    const bool is_chat = meta.type == "single_chat" && !is_group;
     const bool is_recall = meta.type == "recall";
     const bool is_delete =
         meta.type == "delete" || meta.type == "delete_self" ||
         meta.type == "hide" || meta.type == "message_delete" ||
         meta.type == "delete_message";
     const bool is_typing = meta.type == "typing";
-    if (!is_chat && !is_recall && !is_delete && !is_typing) {
+    if (!is_chat && !is_group && !is_recall && !is_delete && !is_typing) {
         SendText(token,
                  MakeWsErrorFrame(meta.client_msg_id, "unsupported type"));
         return;
+    }
+    if (is_group) {
+        if (meta.group_id <= 0 && !meta.session_id.starts_with("group:")) {
+            SendText(token, MakeWsErrorFrame(meta.client_msg_id,
+                                             "group_id is required", 400));
+            return;
+        }
     }
     if (is_chat && meta.to_user_id <= 0) {
         SendText(token,
@@ -376,6 +387,11 @@ void WsServer::HandleText(ConnToken token, int64_t user_id,
         req.set_msg_seq(meta.msg_seq);
     } else if (is_typing) {
         req.set_kind(UPSTREAM_TYPING);
+        req.set_session_id(meta.session_id);
+    } else if (is_group) {
+        req.set_scene(SCENE_GROUP);
+        req.set_to_user_id(0);
+        req.set_group_id(meta.group_id);
         req.set_session_id(meta.session_id);
     }
 

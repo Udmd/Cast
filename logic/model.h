@@ -20,11 +20,13 @@ struct User {
 
 enum class SessionType {
     kSingle = 0,
+    kGroup = 1,
 };
 
 // 会话 ID 约定（Redis / MySQL / Kafka 共用同一套字符串）：
 //   单聊   single:{较小 uid}:{较大 uid}
 inline constexpr std::string_view kSingleSessionPrefix = "single:";
+inline constexpr std::string_view kGroupSessionPrefix = "group:";
 
 inline bool StartsWithPrefix(const std::string& s, std::string_view prefix) {
     return s.size() >= prefix.size() &&
@@ -36,6 +38,11 @@ inline std::string MakeSingleSessionId(UserId user_a, UserId user_b) {
     return fmt::format("{}{}:{}", kSingleSessionPrefix, user_a, user_b);
 }
 
+inline std::string MakeGroupSessionId(int64_t gid) {
+    return fmt::format("{}{}", kGroupSessionPrefix, gid);
+}
+
+
 // 整段必须是正整数。from_chars 不分配、不抛异常、不认前导空格和尾随垃圾；
 // 原来的 stoll 会把 "2x" 读成 2，还要 try/catch 兜底。
 inline std::optional<int64_t> ParsePositiveId(std::string_view text) {
@@ -44,6 +51,12 @@ inline std::optional<int64_t> ParsePositiveId(std::string_view text) {
     const auto [ptr, ec] = std::from_chars(text.data(), end, value);
     if (ec != std::errc{} || ptr != end || value <= 0) return std::nullopt;
     return value;
+}
+
+inline std::optional<int64_t> ParseGroupSessionId(std::string_view session_id) {
+    if (!session_id.starts_with(kGroupSessionPrefix)) return std::nullopt;
+    session_id.remove_prefix(kGroupSessionPrefix.size());
+    return ParsePositiveId(session_id);
 }
 
 struct SinglePeers {

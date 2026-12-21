@@ -1,4 +1,4 @@
-import { Button, Spin } from 'antd';
+import { Button, Dropdown, Spin, type MenuProps } from 'antd';
 import { ArrowDown, CircleAlert, Loader2 } from 'lucide-react';
 import { Fragment, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Avatar } from '../../components/Avatar';
@@ -167,30 +167,33 @@ function MessageRow({
   const detail = [formatMessageTime(item.time), item.seq ? `#${item.seq}` : null]
     .filter(Boolean)
     .join(' · ');
-  return (
+  const menuItems: MenuProps['items'] = [
+    {
+      key: 'recall',
+      label: <span data-testid="message-menu-recall">撤回</span>,
+      disabled: !mine || !onRecall,
+    },
+    {
+      key: 'delete',
+      label: <span data-testid="message-menu-delete">删除</span>,
+      danger: true,
+      disabled: !onDelete,
+    },
+  ];
+  const handleMenuClick: MenuProps['onClick'] = ({ key }) => {
+    if (key === 'recall') onRecall?.(item);
+    else if (key === 'delete') onDelete?.(item);
+  };
+  const row = (
     <div
       className={`msg-row${mine ? ' mine' : ''}`}
       data-testid="message"
       data-status={item.status}
     >
-      <Avatar name={mine ? name : undefined} id={item.senderId} size={34} />
+      <Avatar name={name} id={item.senderId} size={34} />
       <div className="msg-body">
         <div className="msg-meta">
           <span>{name}</span>
-          {item.status === 'sent' && item.seq ? (
-            <span className="msg-actions">
-              {mine && onRecall ? (
-                <button type="button" className="msg-action" onClick={() => onRecall(item)}>
-                  撤回
-                </button>
-              ) : null}
-              {onDelete ? (
-                <button type="button" className="msg-action" onClick={() => onDelete(item)}>
-                  删除
-                </button>
-              ) : null}
-            </span>
-          ) : null}
         </div>
         <div className="msg-bubble" title={detail}>
           {item.text}
@@ -215,5 +218,12 @@ function MessageRow({
         ) : null}
       </div>
     </div>
+  );
+  // 已确认的消息支持右键菜单：撤回（仅自己发送的可点）/ 删除（仅自己可见）。
+  if (item.status !== 'sent' || item.seq === undefined) return row;
+  return (
+    <Dropdown trigger={['contextMenu']} menu={{ items: menuItems, onClick: handleMenuClick }}>
+      {row}
+    </Dropdown>
   );
 }

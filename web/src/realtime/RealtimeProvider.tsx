@@ -9,7 +9,7 @@ import { listSingleSessions, syncSessions } from '../api/sessions';
 import type { SingleSession } from '../api/types';
 import { queryKeys } from '../app/query-client';
 import { COMET_WS_URL } from '../config';
-import { userChatPath } from '../features/chat/paths';
+import { groupChatPath, userChatPath } from '../features/chat/paths';
 import { useSession } from '../stores/auth-store';
 import { useChatStore } from '../stores/chat-store';
 import { messageFromPush, type DownFrame } from './frames';
@@ -47,7 +47,8 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
   const handleFrame = (frame: DownFrame) => {
     const { activeSessionId, upsert } = useChatStore.getState();
     switch (frame.type) {
-      case 'single_chat': {
+      case 'single_chat':
+      case 'group_chat': {
         upsert(messageFromPush(frame));
         const known = queryClient
           .getQueryData<SingleSession[]>(queryKeys.singleSessions)
@@ -59,14 +60,25 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
           frame.fromUserId !== session.userId
         ) {
           void queryClient.invalidateQueries({ queryKey: queryKeys.unread(frame.sessionId) });
+          const sessionRow = queryClient
+            .getQueryData<SingleSession[]>(queryKeys.singleSessions)
+            ?.find((item) => item.sessionId === frame.sessionId);
+          const fromName =
+            useChatStore.getState().names[frame.fromUserId] ??
+            sessionRow?.peerName ??
+            `用户 ${frame.fromUserId}`;
           notification.open({
             key: frame.sessionId,
             icon: <MessageCircle size={20} color="var(--accent)" />,
-            message: `用户 ${frame.fromUserId} 发来新消息`,
+            message: `${fromName} 发来新消息`,
             description: frame.text,
             onClick: () => {
               notification.destroy(frame.sessionId);
-              navigate(userChatPath(frame.fromUserId));
+              if (frame.sessionId.startsWith('group:')) {
+                navigate(groupChatPath(Number(frame.sessionId.split(':')[1]) || 0));
+              } else {
+                navigate(userChatPath(frame.fromUserId));
+              }
             },
           });
         }

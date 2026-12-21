@@ -16,6 +16,7 @@ bool ParseUpstreamMessage(const std::string& json_str,
     JsonGetInt64Loose(d, "to_user_id", &parsed.to_user_id);
     JsonGetString(d, "session_id", &parsed.session_id);
     JsonGetInt64Loose(d, "msg_seq", &parsed.msg_seq);
+    JsonGetInt64Loose(d, "group_id", &parsed.group_id);
 
     if (parsed.type.empty() && parsed.to_user_id <= 0) return false;
     *meta = std::move(parsed);

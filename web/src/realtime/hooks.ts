@@ -240,3 +240,54 @@ export function useTyping(sessionId: string) {
     socket.sendTyping({ type: 'typing', session_id: sessionId });
   }, [socket, sessionId]);
 }
+
+
+/** 发送群聊消息：先插入发送中条目，ACK 后补全序号 */
+export function useGroupSender(groupId: number, sessionId: string) {
+  const socket = useRealtime();
+  const session = useSession();
+  const queryClient = useQueryClient();
+
+  const deliver = useCallback(
+    async (text: string, clientMsgId: string) => {
+      const { upsert, patch } = useChatStore.getState();
+      const key = messageKey(session.userId, clientMsgId);
+      upsert({
+        key,
+        sessionId,
+        clientMsgId,
+        senderId: session.userId,
+        text,
+        time: Date.now(),
+        status: 'sending',
+        error: undefined,
+      });
+      try {
+        if (!socket) throw new SocketError('未连接到消息服务器，请稍候重试');
+        const ack = await socket.sendMessage({
+          type: 'group_chat',
+          group_id: groupId,
+          client_msg_id: clientMsgId,
+          content: text,
+        });
+        patch(sessionId, key, {
+          status: 'sent',
+          msgId: ack.msgId,
+          seq: splitMsgId(ack.msgId)?.seq,
+          error: undefined,
+        });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.singleSessions });
+      } catch (error) {
+        patch(sessionId, key, { status: 'failed', error: readableError(error, '发送失败') });
+      }
+    },
+    [socket, session.userId, sessionId, groupId, queryClient],
+  );
+
+  const send = useCallback((text: string) => deliver(text, newClientMsgId()), [deliver]);
+  const retry = useCallback(
+    (item: ChatMessage) => deliver(item.text, item.clientMsgId ?? newClientMsgId()),
+    [deliver],
+  );
+  return { send, retry };
+}

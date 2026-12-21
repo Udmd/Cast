@@ -1,7 +1,7 @@
 import { useQueries, useQuery } from '@tanstack/react-query';
 import { Badge, Button, Tooltip } from 'antd';
 import { MessageCirclePlus, MessagesSquare, RefreshCw } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { fetchUnread, listSingleSessions } from '../api/sessions';
 import type { SingleSession } from '../api/types';
@@ -10,8 +10,9 @@ import { Avatar } from '../components/Avatar';
 import { EmptyState, ErrorState, LoadingState } from '../components/LoadState';
 import '../features/chat/chat.css';
 import { latestChat, sortConversations } from '../features/chat/conversations';
-import { CHAT_HOME, parseId, userChatPath } from '../features/chat/paths';
-import { peerName, SingleConversation } from '../features/chat/SingleConversation';
+import { CHAT_HOME, groupChatPath, parseId, userChatPath } from '../features/chat/paths';
+import { SingleConversation } from '../features/chat/SingleConversation';
+import { GroupConversation } from '../features/chat/GroupConversation';
 import { StartChatDialog } from '../features/chat/StartChatDialog';
 import { singleSessionId } from '../realtime/messages';
 import { useSession } from '../stores/auth-store';
@@ -21,23 +22,41 @@ import { formatMessageTime } from '../utils/time';
 /** 消息页：左侧单聊会话列表，右侧显示选中的会话 */
 export function MessagesPage() {
   const session = useSession();
-  const { peerId: peerParam } = useParams();
+  const { peerId: peerParam, groupId: groupParam } = useParams();
   const [dialogOpen, setDialogOpen] = useState(false);
 
   const sessions = useQuery({
     queryKey: queryKeys.singleSessions,
     queryFn: () => listSingleSessions(),
   });
+  const names = useChatStore((state) => state.names);
+  const rememberName = useChatStore((state) => state.rememberName);
+  useEffect(() => {
+    for (const item of sessions.data ?? []) {
+      rememberName(item.peerId, item.peerName);
+    }
+  }, [sessions.data, rememberName]);
 
   const peerId = parseId(peerParam);
+  const groupId = parseId(groupParam);
   const validPeer = peerId !== null && peerId !== session.userId;
+  const validGroup = groupId !== null;
 
   // 新发起、尚无消息的私聊不在服务端列表里，临时置顶
   const singles = useMemo<SingleSession[]>(() => {
     const items = sessions.data ?? [];
     if (!validPeer || items.some((item) => item.peerId === peerId)) return items;
-    return [{ sessionId: singleSessionId(session.userId, peerId), peerId, lastSeq: 0 }, ...items];
-  }, [sessions.data, validPeer, peerId, session.userId]);
+    return [
+      {
+        sessionId: singleSessionId(session.userId, peerId),
+        sessionType: 'single' as const,
+        peerId,
+        peerName: names[peerId] ?? `用户 ${peerId}`,
+        lastSeq: 0,
+      },
+      ...items,
+    ];
+  }, [sessions.data, validPeer, peerId, session.userId, names]);
 
   const live = useChatStore((state) => state.live);
   const entries = useMemo(() => sortConversations(singles, live), [singles, live]);
@@ -53,7 +72,13 @@ export function MessagesPage() {
   );
 
   let main;
-  if (!peerParam) {
+  if (groupParam) {
+    main = validGroup ? (
+      <GroupConversation key={groupId} groupId={groupId} />
+    ) : (
+      <InvalidTarget text="群 ID 无效" />
+    );
+  } else if (!peerParam) {
     main = (
       <EmptyState
         icon={<MessagesSquare size={24} />}
@@ -69,7 +94,7 @@ export function MessagesPage() {
   }
 
   return (
-    <div className={`chat-shell${peerParam ? ' has-active' : ''}`}>
+    <div className={`chat-shell${peerParam || groupParam ? ' has-active' : ''}`}>
       <aside className="chat-aside" aria-label="会话列表">
         <div className="chat-aside-head">
           <div className="chat-aside-title">
@@ -109,7 +134,11 @@ export function MessagesPage() {
         ) : entries.length === 0 ? (
           <EmptyState title="还没有会话" description="点右上角发起私聊" action={startButton} />
         ) : (
-          <ConversationList entries={entries} activePeer={validPeer ? peerId : null} />
+          <ConversationList
+            entries={entries}
+            activePeer={validPeer ? peerId : null}
+            activeGroup={validGroup ? groupId : null}
+          />
         )}
       </aside>
 
@@ -142,12 +171,15 @@ function InvalidTarget({ text }: { text: string }) {
 function ConversationList({
   entries,
   activePeer,
+  activeGroup,
 }: {
   entries: SingleSession[];
   activePeer: number | null;
+  activeGroup: number | null;
 }) {
   const navigate = useNavigate();
   const live = useChatStore((state) => state.live);
+  const names = useChatStore((state) => state.names);
   const unread = useQueries({
     queries: entries.map((entry) => ({
       queryKey: queryKeys.unread(entry.sessionId),
@@ -159,7 +191,10 @@ function ConversationList({
   return (
     <ul className="conv-list">
       {entries.map((entry, index) => {
-        const active = entry.peerId === activePeer;
+        const active =
+          entry.sessionType === 'group'
+            ? entry.groupId === activeGroup
+            : entry.peerId === activePeer;
         const latest = latestChat(live[entry.sessionId]);
         const preview = latest
           ? latest.text
@@ -172,14 +207,24 @@ function ConversationList({
             <button
               type="button"
               className={`conv-item${active ? ' active' : ''}`}
-              onClick={() => navigate(userChatPath(entry.peerId))}
+              onClick={() =>
+                navigate(
+                  entry.sessionType === 'group' && entry.groupId
+                    ? groupChatPath(entry.groupId)
+                    : userChatPath(entry.peerId),
+                )
+              }
               data-testid="conversation"
               aria-current={active ? 'page' : undefined}
             >
-              <Avatar id={entry.peerId} size={38} />
+              <Avatar
+                id={entry.peerId || entry.groupId}
+                name={entry.peerName}
+                size={38}
+              />
               <span className="conv-main">
                 <span className="conv-title">
-                  <span>{peerName(entry.peerId)}</span>
+                  <span>{entry.peerName || names[entry.peerId] || `用户 ${entry.peerId}`}</span>
                   {latest ? (
                     <span className="conv-sub">{formatMessageTime(latest.time)}</span>
                   ) : null}

@@ -28,6 +28,20 @@ inline std::string UpsertSingle(const std::string& session_id, int64_t user1,
         kCols, SqlQuote(session_id), user1, user2, last_msg_seq);
 }
 
+inline std::string UpsertGroup(const std::string& session_id, int64_t gid,
+                               int64_t last_msg_seq) {
+    return fmt::format(
+        "INSERT INTO `session` ({}) VALUES ({}, 1, 0, 0, {}, {}) "
+        "ON DUPLICATE KEY UPDATE "
+        "last_msg_seq=GREATEST(last_msg_seq, VALUES(last_msg_seq))",
+        kCols, SqlQuote(session_id), gid, last_msg_seq);
+}
+
+inline std::string DeleteGroupSession(const std::string& session_id) {
+    return fmt::format("DELETE FROM `session` WHERE session_id={}",
+                       SqlQuote(session_id));
+}
+
 inline std::string ListUserSingle(int64_t user_id) {
     return fmt::format(
         "SELECT {0} FROM `session` WHERE type=0 AND user1_id={1} "

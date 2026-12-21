@@ -9,8 +9,9 @@ namespace zvcast {
 struct UpstreamMessageMeta {
     std::string type;           // single_chat / recall / delete / ...
     int64_t to_user_id{0};      // 单聊对端
-    std::string session_id;     // recall / delete 目标会话
+    std::string session_id;     // recall / delete / group 目标会话
     int64_t msg_seq{0};         // recall / delete 目标消息序号
+    int64_t group_id{0};        // group_chat 群 id
     std::string client_msg_id;  // 客户端生成，ACK 原样带回供匹配
 };
 

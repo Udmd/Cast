@@ -39,13 +39,58 @@ std::string MakeRedisUrl(const std::string& host, int port,
                   : fmt::format("redis://{}{}:{}", auth, host, port);
 }
 
+// 维护 route:<uid> (HASH conn→comet) 与派生 routecomet:<uid> (STRING 逗号去重)，
+// 供 500 人群扇出时一次 MGET 批量取路由。
+constexpr const char* kRouteAddScript = R"lua(
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+local vals = redis.call('HVALS', KEYS[1])
+local seen = {}
+local out = {}
+for i = 1, #vals do
+  local c = vals[i]
+  if c and c ~= '' and not seen[c] then
+    seen[c] = true
+    out[#out + 1] = c
+  end
+end
+redis.call('SET', KEYS[2], table.concat(out, ','))
+return 1
+)lua";
+
+constexpr const char* kRouteRemoveScript = R"lua(
+redis.call('HDEL', KEYS[1], ARGV[1])
+local vals = redis.call('HVALS', KEYS[1])
+local seen = {}
+local out = {}
+for i = 1, #vals do
+  local c = vals[i]
+  if c and c ~= '' and not seen[c] then
+    seen[c] = true
+    out[#out + 1] = c
+  end
+end
+if #out == 0 then
+  redis.call('DEL', KEYS[2])
+else
+  redis.call('SET', KEYS[2], table.concat(out, ','))
+end
+return 1
+)lua";
+
 std::string TokenKey(const std::string& token) { return "token:" + token; }
 std::string RouteKey(int64_t uid) { return fmt::format("route:{}", uid); }
+std::string RouteCometKey(int64_t uid) { return fmt::format("routecomet:{}", uid); }
 std::string SeqKey(const std::string& sid) { return "session:" + sid + ":seq"; }
 std::string HotKey(const std::string& sid) { return "hotmsg:" + sid; }
 std::string HotUserKey(int64_t uid) { return fmt::format("hot:user:{}", uid); }
 std::string ReadCacheKey(int64_t uid) { return fmt::format("read:{}", uid); }
 std::string AdminKey(int64_t uid) { return fmt::format("admin:{}", uid); }
+std::string SpecialSeqKey(const std::string& sid) {
+    return "special:" + sid;
+}
+std::string RecallUserKey(int64_t uid) {
+    return fmt::format("recall:user:{}", uid);
+}
 
 constexpr int64_t kHotMaxSessions = 2048;
 
@@ -166,6 +211,19 @@ if maxn > 0 and #lines > maxn then
 end
 redis.call('SET', key, table.concat(lines, '\n'))
 return found and 1 or 2
+)lua";
+
+// 撤回序号登记：KEYS[1]=special:<sid>, KEYS[2]/[3]=recall:user:<uid1>/<uid2>
+// ARGV[1]=target_seq, ARGV[2]=control_seq, ARGV[3]=session_id
+constexpr const char* kRecordRecallScript = R"lua(
+local special = KEYS[1]
+redis.call('ZADD', special, ARGV[1], ARGV[1])
+redis.call('ZADD', special, ARGV[2], ARGV[2])
+redis.call('SADD', KEYS[2], ARGV[3])
+if KEYS[3] ~= KEYS[2] then
+  redis.call('SADD', KEYS[3], ARGV[3])
+end
+return 1
 )lua";
 
 struct HotRecord {
@@ -324,7 +382,10 @@ co::Task<int64_t> RedisStore::GetUserIdByToken(SeriesWork* cur, std::string toke
 co::Task<bool> RedisStore::AddRoute(SeriesWork* cur, int64_t user_id,
                                     std::string conn_id, std::string comet_id) {
     if (user_id <= 0 || conn_id.empty() || comet_id.empty()) co_return false;
-    const Cmd cmd{"HSET", {RouteKey(user_id), conn_id, comet_id}};
+    const Cmd cmd{"EVAL",
+                  {kRouteAddScript, "2", RouteKey(user_id),
+                   RouteCometKey(user_id), std::move(conn_id),
+                   std::move(comet_id)}};
     const CmdResult r = co_await Exec(cur, &cmd);
     co_return r.ok;
 }
@@ -332,7 +393,9 @@ co::Task<bool> RedisStore::AddRoute(SeriesWork* cur, int64_t user_id,
 co::Task<bool> RedisStore::RemoveRoute(SeriesWork* cur, int64_t user_id,
                                        std::string conn_id) {
     if (user_id <= 0 || conn_id.empty()) co_return false;
-    const Cmd cmd{"HDEL", {RouteKey(user_id), conn_id}};
+    const Cmd cmd{"EVAL",
+                  {kRouteRemoveScript, "2", RouteKey(user_id),
+                   RouteCometKey(user_id), std::move(conn_id)}};
     const CmdResult r = co_await Exec(cur, &cmd);
     co_return r.ok;
 }
@@ -352,6 +415,52 @@ co::Task<std::optional<std::vector<std::string>>> RedisStore::GetUserRoutes(
     std::sort(comets.begin(), comets.end());
     comets.erase(std::unique(comets.begin(), comets.end()), comets.end());
     co_return comets;
+}
+
+co::Task<std::optional<std::unordered_map<int64_t, std::vector<std::string>>>>
+RedisStore::GetUserRoutesBatch(SeriesWork* cur, std::vector<int64_t> user_ids) {
+    std::sort(user_ids.begin(), user_ids.end());
+    user_ids.erase(std::unique(user_ids.begin(), user_ids.end()),
+                   user_ids.end());
+    user_ids.erase(std::remove_if(user_ids.begin(), user_ids.end(),
+                                  [](int64_t uid) { return uid <= 0; }),
+                   user_ids.end());
+    std::unordered_map<int64_t, std::vector<std::string>> out;
+    if (user_ids.empty()) co_return out;
+    std::vector<std::string> params;
+    params.reserve(user_ids.size() + 1);
+    for (int64_t uid : user_ids) params.push_back(RouteCometKey(uid));
+    const Cmd cmd{"MGET", std::move(params)};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
+    for (size_t i = 0; i < user_ids.size(); ++i) {
+        std::vector<std::string> comets;
+        if (i < r.reply.size() && r.reply[i].is_string()) {
+            const std::string raw = r.reply[i].data().s;
+            size_t pos = 0;
+            while (pos < raw.size()) {
+                const size_t comma = raw.find(',', pos);
+                const size_t end =
+                    comma == std::string::npos ? raw.size() : comma;
+                if (end > pos) comets.push_back(raw.substr(pos, end - pos));
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+        }
+        // 离线用户没有 routecomet（MGET 返回 nil）视为无在线路由；不做逐用户回退，
+        // 否则 500 人群离线多时会退化成 500 次串行 Redis 往返。
+        out.emplace(user_ids[i], std::move(comets));
+    }
+    co_return out;
+}
+
+co::Task<int64_t> RedisStore::GetSessionSeq(SeriesWork* cur,
+                                            std::string session_id) {
+    if (session_id.empty()) co_return 0;
+    const Cmd cmd{"GET", {SeqKey(session_id)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || r.reply.is_nil()) co_return 0;
+    co_return ReplyInt(r.reply);
 }
 
 co::Task<int64_t> RedisStore::IncrSessionSeq(SeriesWork* cur,
@@ -646,6 +755,63 @@ co::Task<bool> RedisStore::TryAcquireThrottle(SeriesWork* cur, std::string key,
     const CmdResult r = co_await Exec(cur, &cmd);
     if (!r.ok) co_return false;
     co_return r.reply.is_string() && r.reply.data().s == "OK";
+}
+
+
+co::Task<bool> RedisStore::RecordRecallSeqs(SeriesWork* cur,
+                                            std::string session_id,
+                                            int64_t user1, int64_t user2,
+                                            int64_t target_seq,
+                                            int64_t control_seq) {
+    if (session_id.empty() || target_seq <= 0 || control_seq <= 0) {
+        co_return false;
+    }
+    const std::string ukey1 = user1 > 0 ? RecallUserKey(user1) : std::string();
+    const std::string ukey2 = user2 > 0 ? RecallUserKey(user2) : ukey1;
+    const Cmd cmd{"EVAL",
+                  {kRecordRecallScript,
+                   "3",
+                   SpecialSeqKey(session_id),
+                   ukey1,
+                   ukey2,
+                   std::to_string(target_seq),
+                   std::to_string(control_seq),
+                   session_id}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok) {
+        LOG_WARN("record recall seqs failed session={} target={} control={}",
+                 session_id, target_seq, control_seq);
+    }
+    co_return r.ok;
+}
+
+co::Task<std::optional<std::vector<std::string>>>
+RedisStore::GetRecallSessions(SeriesWork* cur, int64_t user_id) {
+    if (user_id <= 0) co_return std::vector<std::string>{};
+    const Cmd cmd{"SMEMBERS", {RecallUserKey(user_id)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
+    std::vector<std::string> out;
+    out.reserve(r.reply.size());
+    for (size_t i = 0; i < r.reply.size(); ++i) {
+        if (r.reply[i].is_string() && !r.reply[i].data().s.empty()) {
+            out.push_back(r.reply[i].data().s);
+        }
+    }
+    co_return out;
+}
+
+co::Task<int64_t> RedisStore::CountSpecialSeqsAfter(SeriesWork* cur,
+                                                    std::string session_id,
+                                                    int64_t after_seq) {
+    if (session_id.empty()) co_return 0;
+    const Cmd cmd{"ZCOUNT",
+                  {SpecialSeqKey(session_id),
+                   "(" + std::to_string(after_seq < 0 ? 0 : after_seq),
+                   "+inf"}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_integer()) co_return 0;
+    co_return r.reply.integer();
 }
 
 }  // namespace zvcast

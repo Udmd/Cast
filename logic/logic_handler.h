@@ -6,6 +6,7 @@
 
 #include "co_task.h"
 #include "config.h"
+#include "group_dao.h"
 #include "job/comet_srpc_client.h"
 #include "kafka_producer.h"
 #include "message_dao.h"
@@ -21,9 +22,9 @@ namespace zvcast {
 class LogicHandler {
    public:
     LogicHandler(RedisStore* redis, KafkaProducer* producer, MessageDao* messages,
-                 const Config& cfg);
+                 GroupDao* groups, GroupCache* group_cache, const Config& cfg);
     LogicHandler(RedisStore* redis, KafkaProducer* producer)
-        : LogicHandler(redis, producer, nullptr, Config{}) {}
+        : LogicHandler(redis, producer, nullptr, nullptr, nullptr, Config{}) {}
 
     // GET token:<token> → uid，再 HSET route:<uid> conn_id comet_id。
     co::Task<void> VerifyToken(SeriesWork* series, const VerifyTokenRequest* req,
@@ -42,6 +43,11 @@ class LogicHandler {
     co::Task<void> SendChat(SeriesWork* series,
                             const UpstreamMessageRequest* req,
                             UpstreamMessageReply* resp);
+    co::Task<void> SendGroupChat(SeriesWork* series,
+                                 const UpstreamMessageRequest* req,
+                                 UpstreamMessageReply* resp);
+    co::Task<std::optional<std::vector<int64_t>>> LoadGroupMembers(
+        SeriesWork* series, int64_t gid);
     co::Task<void> HandleRecall(SeriesWork* series,
                                 const UpstreamMessageRequest* req,
                                 UpstreamMessageReply* resp);
@@ -56,7 +62,10 @@ class LogicHandler {
     RedisStore* redis_;
     KafkaProducer* producer_;  // topic push_to_comet
     MessageDao* messages_;     // 撤回校验回源 / 仅自己删除
+    GroupDao* groups_;         // 群成员校验 / 群扇出 targets
+    GroupCache* group_cache_;  // 进程内群成员缓存（TTL ≤ 1s，写路径失效）
     int recall_window_sec_{120};
+    int group_cache_ttl_ms_{1000};
     std::set<int64_t> admin_user_ids_;
     std::map<std::string, std::string> comet_addrs_;  // comet_id → host:port
     CometSrpcClient comet_client_;  // typing 直连目标 Comet Push RPC

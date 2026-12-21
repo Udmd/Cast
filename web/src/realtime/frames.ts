@@ -10,6 +10,14 @@ export interface SingleChatUp {
   content: string;
 }
 
+/** 群聊消息上行帧 */
+export interface GroupChatUp {
+  type: 'group_chat';
+  group_id: number;
+  client_msg_id: string;
+  content: string;
+}
+
 /** 撤回上行帧：session_id + 被撤回的 msg_seq */
 export interface RecallUp {
   type: 'recall';
@@ -32,7 +40,7 @@ export interface TypingUp {
   session_id: string;
 }
 
-export type UpstreamFrame = SingleChatUp | RecallUp | DeleteUp;
+export type UpstreamFrame = SingleChatUp | GroupChatUp | RecallUp | DeleteUp;
 
 /* ---------- 下行帧 ---------- */
 
@@ -52,7 +60,7 @@ export interface ErrorFrame {
 
 /** 单聊推送：上行原文 + Logic 注入的 msg_id、msg_seq、create_time、from_user_id */
 export interface PushFrame {
-  type: 'single_chat';
+  type: 'single_chat' | 'group_chat';
   sessionId: string;
   msgId?: string;
   seq?: number;
@@ -194,6 +202,7 @@ export function parseFrame(raw: string): DownFrame {
       };
     }
     case 'single_chat':
+    case 'group_chat':
       return parsePush(data, raw);
     case 'read_sync': {
       const sessionId = str(data.session_id);
@@ -221,7 +230,7 @@ function parsePush(data: Record<string, unknown>, raw: string): DownFrame {
   if (!sessionId) return { type: 'unknown', raw };
 
   return {
-    type: 'single_chat',
+    type: data.type === 'group_chat' ? 'group_chat' : 'single_chat',
     sessionId,
     msgId,
     seq: num(data.msg_seq) ?? fromMsgId?.seq,

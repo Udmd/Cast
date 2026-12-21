@@ -2,6 +2,7 @@
 
 #include "co_task.h"
 #include "config.h"
+#include "group_dao.h"
 #include "message_dao.h"
 #include "net/http_server_lite.h"
 #include "redis_store.h"
@@ -35,6 +36,8 @@ class HttpApiServer {
         MessageDao* messages{nullptr};
         UserSessionStateDao* states{nullptr};
         KafkaProducer* producer{nullptr};  // mark_read 推 read_sync 事件
+        GroupDao* groups{nullptr};
+        GroupCache* group_cache{nullptr};
     };
 
     HttpApiServer(uint16_t port, Deps deps, const Config& config);
@@ -55,18 +58,32 @@ class HttpApiServer {
     co::Task<void> handleUnread(RequestContextPtr ctx);
     co::Task<void> handleSync(RequestContextPtr ctx);
     co::Task<void> handleDeleteMessage(RequestContextPtr ctx);
+    co::Task<void> handleUserInfo(RequestContextPtr ctx);
+    // 群聊接口
+    co::Task<void> handleGroupCreate(RequestContextPtr ctx);
+    co::Task<void> handleGroupInvite(RequestContextPtr ctx);
+    co::Task<void> handleGroupRemoveMember(RequestContextPtr ctx);
+    co::Task<void> handleGroupLeave(RequestContextPtr ctx);
+    co::Task<void> handleGroupDisband(RequestContextPtr ctx);
+    co::Task<void> handleGroupInfo(RequestContextPtr ctx);
+    co::Task<void> handleGroupMembers(RequestContextPtr ctx);
 
     // 从 Authorization: Bearer <token> 取 token 查 Redis。失败已回 401，返回 0。
     co::Task<int64_t> Authenticate(RequestContextPtr ctx);
     // 单聊 session_id 必须包含本人（防越权读别人的会话）。失败已回错，返回 false。
     bool CheckSessionAccess(const RequestContextPtr& ctx, int64_t user_id,
                             const std::string& session_id);
+    // 单聊/群聊统一访问校验：群聊需要查 group_member 并返回 join_seq。
+    co::Task<bool> CheckSessionAccessEx(RequestContextPtr ctx, int64_t user_id,
+                                        const std::string& session_id,
+                                        int64_t* join_seq);
     // 登录 / 注册成功后发 token 并回包。
     co::Task<void> IssueToken(RequestContextPtr ctx, int64_t user_id,
                               std::string name, const std::string& account);
 
     Deps deps_;
     int sync_max_messages_{100};  // /api/sync 每会话最多返回条数
+    int group_max_members_{500};
     std::set<int64_t> admin_ids_;
     std::set<std::string> admin_accounts_;
     ::zvcast::net::HttpServerLite server_;  // workflow HTTP 监听

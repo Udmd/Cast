@@ -11,6 +11,7 @@ import {
   useTyping,
 } from '../../realtime/hooks';
 import { singleSessionId } from '../../realtime/messages';
+import { usePeerDisplayName } from './useDisplayName';
 import { useSession } from '../../stores/auth-store';
 import { useChatStore } from '../../stores/chat-store';
 import { ChatHeader } from './ChatHeader';
@@ -19,7 +20,7 @@ import { useSendBlockedReason } from './ConnectionBadge';
 import { MessageList } from './MessageList';
 import { CHAT_HOME } from './paths';
 
-export const peerName = (id: number) => `用户 ${id}`;
+export const peerName = (id: number) => `用户 ${id}`;  // fallback
 
 export function SingleConversation({ peerId }: { peerId: number }) {
   const session = useSession();
@@ -32,15 +33,20 @@ export function SingleConversation({ peerId }: { peerId: number }) {
   const actions = useMessageActions(sessionId);
   const typing = useTyping(sessionId);
   const peerReadSeq = useChatStore((state) => state.peerReadSeq[sessionId] ?? 0);
+  const names = useChatStore((state) => state.names);
+  const displayName = usePeerDisplayName(peerId);
   const blockedReason = useSendBlockedReason();
-  const nameOf = useCallback((id: number) => peerName(id), []);
+  const nameOf = useCallback(
+    (id: number) => (id === peerId ? displayName : (names[id] ?? peerName(id))),
+    [peerId, displayName, names],
+  );
 
   return (
     <>
       <ChatHeader
         onBack={() => navigate(CHAT_HOME)}
         avatar={<Avatar id={peerId} size={38} />}
-        title={peerName(peerId)}
+        title={displayName}
         subtitle={
           <>
             <span>私聊</span>
@@ -72,7 +78,7 @@ export function SingleConversation({ peerId }: { peerId: number }) {
         onSend={(text) => void send(text)}
         onTyping={typing}
         blockedReason={blockedReason}
-        placeholder={`发消息给 ${peerName(peerId)}`}
+        placeholder={`发消息给 ${displayName}`}
       />
     </>
   );

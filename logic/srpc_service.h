@@ -5,6 +5,8 @@
 
 namespace zvcast {
 
+class GroupCache;
+class GroupDao;
 class KafkaProducer;
 class MessageDao;
 class RedisStore;
@@ -14,7 +16,8 @@ struct Config;
 class LogicSrpcService {
    public:
     LogicSrpcService(RedisStore* redis, KafkaProducer* producer,
-                     MessageDao* messages, const Config& cfg);
+                     MessageDao* messages, GroupDao* groups,
+                     GroupCache* group_cache, const Config& cfg);
     ~LogicSrpcService();
 
     bool Start(const std::string& addr, int port);

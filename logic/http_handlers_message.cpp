@@ -4,6 +4,7 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "hot_message.h"
@@ -53,42 +54,109 @@ co::Task<void> HttpApiServer::handleSingleSessionList(RequestContextPtr ctx) {
     const int64_t user_id = co_await Authenticate(ctx);
     if (user_id <= 0) co_return;
 
+    SeriesWork* series = request_series(ctx);
     auto [ok, sessions, err] =
         co_await co::Await<bool, std::vector<Session>, std::string>(
             [&](auto done) {
-                deps_.sessions->ListUserSingleSessions(request_series(ctx), user_id,
+                deps_.sessions->ListUserSingleSessions(series, user_id,
                                                        std::move(done));
             });
     if (!ok) {
         finish_error(ctx, 500, fmt::format("list sessions failed: {}", err));
         co_return;
     }
-    // last_msg_seq = max(MySQL 已落盘水位, 热窗口最大 seq)，与 /api/sync 的
-    // latest_seq 口径一致：ACK 后不等 Job 落盘就能看到最新水位。
-    std::vector<RedisStore::HotQuery> hot_queries;
-    hot_queries.reserve(sessions.size());
+    std::vector<UserGroupInfo> groups;
+    if (deps_.groups) {
+        auto [gok, loaded, gerr] =
+            co_await co::Await<bool, std::vector<UserGroupInfo>, std::string>(
+                [&](auto done) {
+                    deps_.groups->ListUserGroups(series, user_id, std::move(done));
+                });
+        if (!gok) {
+            finish_error(ctx, 500,
+                         fmt::format("list user groups failed: {}", gerr));
+            co_return;
+        }
+        groups = std::move(loaded);
+    }
+
+    struct ListEntry {
+        std::string session_id;
+        std::string session_type;
+        int64_t peer_user_id{0};
+        int64_t group_id{0};
+        std::string name;
+        int64_t last_msg_seq{0};
+        int64_t join_seq{0};
+    };
+    std::vector<ListEntry> entries;
+    entries.reserve(sessions.size() + groups.size());
     for (const auto& s : sessions) {
-        hot_queries.push_back({s.id, std::numeric_limits<int64_t>::max()});
+        const int64_t peer_id = (s.user1_id == user_id) ? s.user2_id : s.user1_id;
+        if (peer_id <= 0) continue;
+        entries.push_back(ListEntry{s.id, "single", peer_id, 0, "", s.last_msg_seq, 0});
+    }
+    for (const auto& g : groups) {
+        entries.push_back(ListEntry{MakeGroupSessionId(g.gid), "group", 0, g.gid,
+                                    g.name, g.last_msg_seq, g.join_seq});
+    }
+
+    // last_msg_seq = max(MySQL 已落盘水位, 热窗口最大 seq)。
+    std::vector<RedisStore::HotQuery> hot_queries;
+    hot_queries.reserve(entries.size());
+    for (const auto& e : entries) {
+        hot_queries.push_back({e.session_id, std::numeric_limits<int64_t>::max()});
     }
     std::map<std::string, RedisStore::HotBatchEntry> hot_map;
     if (!hot_queries.empty()) {
-        auto hot_opt = co_await deps_.redis->GetHotBatch(
-            request_series(ctx), hot_queries, 1);
+        auto hot_opt = co_await deps_.redis->GetHotBatch(series, hot_queries, 1);
         if (hot_opt) hot_map = std::move(*hot_opt);
+    }
+
+    // 批量取单聊对端用户名。
+    std::vector<int64_t> peer_ids;
+    for (const auto& e : entries) {
+        if (e.session_type == "single" && e.peer_user_id > 0) {
+            peer_ids.push_back(e.peer_user_id);
+        }
+    }
+    std::unordered_map<int64_t, std::string> names;
+    if (!peer_ids.empty()) {
+        auto [nok, loaded, nerr] =
+            co_await co::Await<bool, std::unordered_map<int64_t, std::string>,
+                               std::string>([&](auto done) {
+                deps_.users->GetUserNamesByIds(series, std::move(peer_ids),
+                                               std::move(done));
+            });
+        if (nok) names = std::move(loaded);
+        else LOG_WARN("list session peer names failed: {}", nerr);
     }
 
     JsonObj data;
     auto arr = data.Arr("sessions");
-    for (const auto& s : sessions) {
-        const int64_t peer_id = (s.user1_id == user_id) ? s.user2_id : s.user1_id;
-        if (peer_id <= 0) continue;
-        int64_t last_seq = s.last_msg_seq;
-        if (auto it = hot_map.find(s.id); it != hot_map.end()) {
+    for (const auto& e : entries) {
+        int64_t last_seq = e.last_msg_seq;
+        if (auto it = hot_map.find(e.session_id); it != hot_map.end()) {
             last_seq = std::max(last_seq, it->second.max_seq);
         }
         JsonVal entry = JsonVal::Object();
-        JsonPutStr(&entry, "session_id", s.id);
-        JsonPutI64(&entry, "peer_user_id", peer_id);
+        JsonPutStr(&entry, "session_id", e.session_id);
+        JsonPutStr(&entry, "session_type", e.session_type);
+        JsonPutStr(&entry, "type", e.session_type);
+        JsonPutI64(&entry, "peer_user_id", e.peer_user_id);
+        std::string display_name = e.name;
+        if (e.session_type == "single") {
+            if (auto nit = names.find(e.peer_user_id); nit != names.end()) {
+                display_name = nit->second;
+            }
+        }
+        JsonPutStr(&entry, "peer_name", display_name);
+        if (e.session_type == "group") {
+            JsonPutI64(&entry, "group_id", e.group_id);
+            JsonPutI64(&entry, "gid", e.group_id);
+            JsonPutStr(&entry, "group_name", e.name);
+            JsonPutI64(&entry, "join_seq", e.join_seq);
+        }
         JsonPutI64(&entry, "last_msg_seq", last_seq);
         arr.PushBack(entry);
     }
@@ -103,7 +171,10 @@ co::Task<void> HttpApiServer::handleHistory(RequestContextPtr ctx) {
     JsonDoc j;
     std::string session_id;
     if (!ReadSessionId(ctx, &j, &session_id)) co_return;
-    if (!CheckSessionAccess(ctx, user_id, session_id)) co_return;
+    int64_t join_seq = 0;
+    if (!co_await CheckSessionAccessEx(ctx, user_id, session_id, &join_seq)) {
+        co_return;
+    }
     int64_t anchor_seq = 0;
     int limit = 20;
     JsonGetInt64(j, "anchor_seq", &anchor_seq);
@@ -135,14 +206,14 @@ co::Task<void> HttpApiServer::handleHistory(RequestContextPtr ctx) {
 
     std::map<int64_t, std::string, std::greater<int64_t>> by_seq;
     for (const auto& m : msgs) {
-        if (is_hidden(m.msg_seq)) continue;
+        if (m.msg_seq <= join_seq || is_hidden(m.msg_seq)) continue;
         by_seq.emplace(m.msg_seq, MessageToHttpJson(m));
     }
     auto hot = co_await deps_.redis->GetHotRangeDesc(series, session_id,
                                                      anchor_seq, limit);
     if (hot) {
         for (const auto& rec : hot->messages) {
-            if (is_hidden(rec.seq)) continue;
+            if (rec.seq <= join_seq || is_hidden(rec.seq)) continue;
             // 热窗口优先于 MySQL：撤回后热窗口里的 recalled 版本覆盖库里的旧行。
             by_seq[rec.seq] = rec.json;
         }
@@ -168,7 +239,10 @@ co::Task<void> HttpApiServer::handleMarkRead(RequestContextPtr ctx) {
         finish_error(ctx, 400, "read_seq must be positive");
         co_return;
     }
-    if (!CheckSessionAccess(ctx, user_id, session_id)) co_return;
+    int64_t join_seq = 0;
+    if (!co_await CheckSessionAccessEx(ctx, user_id, session_id, &join_seq)) {
+        co_return;
+    }
 
     SeriesWork* series = request_series(ctx);
     auto [old_ok, old_read, old_err] =
@@ -208,7 +282,12 @@ co::Task<void> HttpApiServer::handleMarkRead(RequestContextPtr ctx) {
     const int64_t hot_latest =
         co_await deps_.redis->GetHotLatest(series, session_id);
     const int64_t latest = std::max(persisted, hot_latest);
-    const int64_t unread = latest > read_seq ? latest - read_seq : 0;
+    const int64_t effective_read = std::max(read_seq, join_seq);
+    int64_t unread =
+        latest > effective_read ? latest - effective_read : 0;
+    const int64_t special = co_await deps_.redis->CountSpecialSeqsAfter(
+        series, session_id, effective_read);
+    if (special > 0) unread = std::max<int64_t>(0, unread - special);
 
     if (deps_.producer) {
         PushToCometRequest record;
@@ -278,7 +357,10 @@ co::Task<void> HttpApiServer::handleDeleteMessage(RequestContextPtr ctx) {
         finish_error(ctx, 400, "msg_seq must be positive");
         co_return;
     }
-    if (!CheckSessionAccess(ctx, user_id, session_id)) co_return;
+    int64_t join_seq = 0;
+    if (!co_await CheckSessionAccessEx(ctx, user_id, session_id, &join_seq)) {
+        co_return;
+    }
 
     SeriesWork* series = request_series(ctx);
     auto [ok, err] = co_await co::Await<bool, std::string>([&](auto done) {
@@ -304,7 +386,10 @@ co::Task<void> HttpApiServer::handleUnread(RequestContextPtr ctx) {
     JsonDoc j;
     std::string session_id;
     if (!ReadSessionId(ctx, &j, &session_id)) co_return;
-    if (!CheckSessionAccess(ctx, user_id, session_id)) co_return;
+    int64_t join_seq = 0;
+    if (!co_await CheckSessionAccessEx(ctx, user_id, session_id, &join_seq)) {
+        co_return;
+    }
 
     SeriesWork* series = request_series(ctx);
     auto [rok, read_seq, rerr] =
@@ -325,8 +410,15 @@ co::Task<void> HttpApiServer::handleUnread(RequestContextPtr ctx) {
     // 与 /api/sync 口径一致：ACK 后未落盘的消息也从热窗口计入，避免未读抖动。
     const int64_t hot_latest = co_await deps_.redis->GetHotLatest(series, session_id);
     if (hot_latest > latest) latest = hot_latest;
+    const int64_t effective_read = std::max(read_seq, join_seq);
+    int64_t unread =
+        latest > effective_read ? latest - effective_read : 0;
+    // 撤回控制消息与被撤回的原消息不计入未读。
+    const int64_t special = co_await deps_.redis->CountSpecialSeqsAfter(
+        series, session_id, effective_read);
+    if (special > 0) unread = std::max<int64_t>(0, unread - special);
     JsonObj data;
-    data.I64("unread", latest > read_seq ? latest - read_seq : 0);
+    data.I64("unread", unread);
     finish_json(ctx, 0, "ok", data.Dump());
 }
 

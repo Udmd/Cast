@@ -1,6 +1,7 @@
 #include "srpc_service.h"
 
 #include "config.h"
+#include "group_dao.h"
 #include "logging.h"
 #include "logic_handler.h"
 #include "message_dao.h"
@@ -12,8 +13,8 @@ namespace zvcast {
 class LogicSrpcService::Impl : public LogicService::Service {
    public:
     Impl(RedisStore* redis, KafkaProducer* producer, MessageDao* messages,
-         const Config& cfg)
-        : handler_(redis, producer, messages, cfg) {}
+         GroupDao* groups, GroupCache* group_cache, const Config& cfg)
+        : handler_(redis, producer, messages, groups, group_cache, cfg) {}
 
     // 协程在当前线程立刻开跑，第一次 co_await 时把 Redis / Kafka 任务挂到
     // ctx->get_series() 上返回；series 跑完 srpc 才回包。
@@ -65,8 +66,10 @@ class LogicSrpcService::Impl : public LogicService::Service {
 };
 
 LogicSrpcService::LogicSrpcService(RedisStore* redis, KafkaProducer* producer,
-                                   MessageDao* messages, const Config& cfg)
-    : impl_(std::make_unique<Impl>(redis, producer, messages, cfg)) {}
+                                   MessageDao* messages, GroupDao* groups,
+                                   GroupCache* group_cache, const Config& cfg)
+    : impl_(std::make_unique<Impl>(redis, producer, messages, groups,
+                                   group_cache, cfg)) {}
 
 LogicSrpcService::~LogicSrpcService() { Stop(); }
 

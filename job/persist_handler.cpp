@@ -39,6 +39,17 @@ bool BuildUpsertSql(const PushToCometRequest& req, int64_t max_seq,
                                           peers->high.value(), max_seq);
         return true;
     }
+    if (req.scene() == SCENE_GROUP) {
+        const auto gid = ParseGroupSessionId(session_id);
+        if (!gid) {
+            if (err_msg)
+                *err_msg =
+                    fmt::format("invalid group session_id: {}", session_id);
+            return false;
+        }
+        *sql = sql::session::UpsertGroup(session_id, *gid, max_seq);
+        return true;
+    }
     if (err_msg) *err_msg = "unsupported scene";
     return false;
 }
