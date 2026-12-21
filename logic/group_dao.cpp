@@ -53,6 +53,20 @@ void GroupDao::InsertMember(SeriesWork* cur, int64_t gid, int64_t user_id,
         });
 }
 
+void GroupDao::InsertMembers(SeriesWork* cur, int64_t gid,
+                             const std::vector<std::pair<int64_t, int>>& users,
+                             int64_t join_seq, Done cb) {
+    if (mysql_url_.empty() || gid <= 0 || users.empty()) {
+        if (cb) cb(!users.empty(), "invalid arguments");
+        return;
+    }
+    push_mysql_query(
+        cur, mysql_url_, sql::group::InsertMembers(gid, users, join_seq),
+        [cb = std::move(cb)](WFMySQLTask*, const MySQLQueryResult& r) {
+            FinishDone(cb, true, r);
+        });
+}
+
 void GroupDao::GetGroupInfo(SeriesWork* cur, int64_t gid, InfoDone cb) {
     if (mysql_url_.empty() || gid <= 0) {
         if (cb) cb(false, false, GroupInfo{}, "invalid arguments");

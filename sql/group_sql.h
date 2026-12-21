@@ -32,6 +32,22 @@ inline std::string InsertMember(int64_t gid, int64_t user_id, int role,
         gid, user_id, role, join_seq);
 }
 
+inline std::string InsertMembers(int64_t gid,
+                                 const std::vector<std::pair<int64_t, int>>& users,
+                                 int64_t join_seq) {
+    if (users.empty()) return {};
+    std::string values;
+    for (size_t i = 0; i < users.size(); ++i) {
+        if (i > 0) values += ", ";
+        values += fmt::format("({}, {}, {}, {})", gid, users[i].first,
+                              users[i].second, join_seq);
+    }
+    return fmt::format(
+        "INSERT IGNORE INTO group_member(gid, user_id, role, join_seq) "
+        "VALUES {}",
+        values);
+}
+
 inline std::string SelectMember(int64_t gid, int64_t user_id) {
     return fmt::format(
         "SELECT role, join_seq FROM group_member WHERE gid={} AND user_id={} "

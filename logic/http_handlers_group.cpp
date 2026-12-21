@@ -118,16 +118,20 @@ co::Task<void> HttpApiServer::handleGroupCreate(RequestContextPtr ctx) {
         finish_error(ctx, 500, fmt::format("create group failed: {}", cerr));
         co_return;
     }
-    for (int64_t uid : ids) {
-        const int role = uid == user_id ? 1 : 0;
+    {
+        std::vector<std::pair<int64_t, int>> members;
+        members.reserve(ids.size());
+        for (int64_t uid : ids) {
+            members.emplace_back(uid, uid == user_id ? 1 : 0);
+        }
         auto [mok, merr] =
             co_await co::Await<bool, std::string>([&](auto done) {
-                deps_.groups->InsertMember(series, gid, uid, role, 0,
-                                           std::move(done));
+                deps_.groups->InsertMembers(series, gid, members, 0,
+                                            std::move(done));
             });
         if (!mok) {
             finish_error(ctx, 500,
-                         fmt::format("add group member failed: {}", merr));
+                         fmt::format("add group members failed: {}", merr));
             co_return;
         }
     }
@@ -208,15 +212,18 @@ co::Task<void> HttpApiServer::handleGroupInvite(RequestContextPtr ctx) {
     const std::string session_id = MakeGroupSessionId(gid);
     const int64_t join_seq =
         co_await deps_.redis->GetSessionSeq(series, session_id);
-    for (int64_t uid : ids) {
+    {
+        std::vector<std::pair<int64_t, int>> members;
+        members.reserve(ids.size());
+        for (int64_t uid : ids) members.emplace_back(uid, 0);
         auto [mok, merr] =
             co_await co::Await<bool, std::string>([&](auto done) {
-                deps_.groups->InsertMember(series, gid, uid, 0, join_seq,
-                                           std::move(done));
+                deps_.groups->InsertMembers(series, gid, members, join_seq,
+                                            std::move(done));
             });
         if (!mok) {
             finish_error(ctx, 500,
-                         fmt::format("invite group member failed: {}", merr));
+                         fmt::format("invite group members failed: {}", merr));
             co_return;
         }
     }

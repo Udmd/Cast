@@ -63,6 +63,10 @@ class GroupDao {
                          int64_t owner_id, IdDone cb);
     void InsertMember(SeriesWork* cur, int64_t gid, int64_t user_id, int role,
                       int64_t join_seq, Done cb);
+    // 批量插入（建群/批量邀请，一条多行 INSERT IGNORE）。
+    void InsertMembers(SeriesWork* cur, int64_t gid,
+                       const std::vector<std::pair<int64_t, int>>& users,
+                       int64_t join_seq, Done cb);
     void GetGroupInfo(SeriesWork* cur, int64_t gid, InfoDone cb);
     void GetMember(SeriesWork* cur, int64_t gid, int64_t user_id,
                    MemberDone cb);
