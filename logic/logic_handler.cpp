@@ -293,6 +293,51 @@ co::Task<void> LogicHandler::SendGroupChat(SeriesWork* series,
         LOG_WARN("AddHotMessage group failed session={} seq={}", session_id,
                  msg_seq);
     }
+
+    // 群聊在线扇出：Logic 直接按 routecomet:<uid> 批量查 Comet 并调
+    // CometService.PushToComet（不绕 Job Push 消费组，省掉一段 Kafka 消费延迟）；
+    // 离线成员没有 routecomet 自动跳过，靠 /api/sync 补拉。
+    {
+        std::vector<int64_t> uids;
+        uids.reserve(members->size());
+        for (int64_t uid : *members) {
+            if (uid > 0) uids.push_back(uid);
+        }
+        auto routes_opt = co_await redis_->GetUserRoutesBatch(series, uids);
+        if (!routes_opt) {
+            LOG_WARN("group batch routes failed gid={} msg_seq={}", gid, msg_seq);
+        } else {
+            std::set<std::string> comets;
+            for (const auto& [uid, cs] : *routes_opt) {
+                (void)uid;
+                for (const auto& c : cs) comets.insert(c);
+            }
+            for (const auto& comet_id : comets) {
+                const auto cit = comet_addrs_.find(comet_id);
+                if (cit == comet_addrs_.end()) {
+                    LOG_WARN("group push unknown comet_id={}", comet_id);
+                    continue;
+                }
+                PushToCometRequest fan;
+                *fan.mutable_message() = cm;
+                fan.set_scene(SCENE_GROUP);
+                fan.set_to_user_id(0);
+                fan.set_kind(PUSH_KIND_MESSAGE);
+                fan.set_comet_id(comet_id);
+                for (const auto& t : record.targets()) {
+                    *fan.add_targets() = t;
+                }
+                const bool ok = co_await co::Await<bool>([&](auto cb) {
+                    comet_client_.Send(series, cit->second, fan, std::move(cb));
+                });
+                if (!ok) {
+                    LOG_WARN("group direct push failed gid={} comet={} seq={}",
+                             gid, comet_id, msg_seq);
+                }
+            }
+        }
+    }
+
     *resp->mutable_message() = std::move(cm);
     SetError(resp->mutable_error(), 0, "ok");
 }

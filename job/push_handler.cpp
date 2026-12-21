@@ -58,6 +58,12 @@ co::Task<void> PushHandler::HandleBatch(SeriesWork* series,
 
 co::Task<void> PushHandler::PushOne(SeriesWork* series,
                                     const PushToCometRequest* record) {
+    // 群聊消息由 Logic 直接按在线路由扇出到 Comet（省 Kafka 消费延迟）；
+    // Push 组只消费 Persist 路需要的消息记录，不再重复推送。
+    if (record->kind() == PUSH_KIND_MESSAGE &&
+        record->scene() == SCENE_GROUP) {
+        co_return;
+    }
     // mark_read 产生的 read_sync：推给本人全部连接（每台 Comet 一条 RPC）。
     if (record->kind() == PUSH_KIND_READ_SYNC) {
         std::vector<int64_t> uids;
