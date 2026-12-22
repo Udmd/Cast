@@ -178,10 +178,14 @@ co::Task<void> HttpApiServer::handleSync(RequestContextPtr ctx) {
     // 哪部分首次未加载就各自从 MySQL 回填一次。
     std::unordered_map<std::string, int64_t> reads;
     RedisStore::HiddenMap hidden;
+    bool groups_loaded = false;
+    std::vector<int64_t> cached_group_gids;
     auto cached = co_await deps_.redis->GetSyncCache(series, user_id);
     if (cached) {
         reads = std::move(cached->reads);
         hidden = std::move(cached->hidden);
+        groups_loaded = cached->groups_loaded;
+        cached_group_gids = std::move(cached->group_gids);
         if (!cached->reads_loaded || !cached->hidden_loaded) {
             // markers 可能单独缺失，下面按需回填。
             if (!cached->reads_loaded) {
@@ -301,7 +305,8 @@ co::Task<void> HttpApiServer::handleSync(RequestContextPtr ctx) {
     }
 
     // 群会话：持久成员关系保证离线成员也能在同步里发现群；join_seq 限制可见历史。
-    if (deps_.groups) {
+    // 用户无群时命中空缓存直接跳过 MySQL（避免 200 会话单聊用户多一次查询）。
+    if (deps_.groups && (!groups_loaded || !cached_group_gids.empty())) {
         auto [gok, groups, gerr] =
             co_await co::Await<bool, std::vector<UserGroupInfo>, std::string>(
                 [&](auto done) {
@@ -312,6 +317,14 @@ co::Task<void> HttpApiServer::handleSync(RequestContextPtr ctx) {
             finish_error(ctx, 500,
                          fmt::format("list user groups failed: {}", gerr));
             co_return;
+        }
+        if (!groups_loaded) {
+            std::vector<int64_t> gids;
+            gids.reserve(groups.size());
+            for (const auto& g : groups) {
+                if (g.gid > 0) gids.push_back(g.gid);
+            }
+            co_await deps_.redis->SaveUserGroups(series, user_id, gids);
         }
         for (const auto& g : groups) {
             if (g.gid <= 0) continue;

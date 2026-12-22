@@ -597,6 +597,29 @@ co::Task<std::optional<RedisStore::SyncCache>> RedisStore::GetSyncCache(
             out.hidden_loaded = true;
             continue;
         }
+        if (field == "_groups_loaded") {
+            out.groups_loaded = true;
+            continue;
+        }
+        if (field == "_groups") {
+            const std::string raw = r.reply[i + 1].data().s;
+            size_t pos = 0;
+            while (pos < raw.size()) {
+                const size_t comma = raw.find(',', pos);
+                const size_t end =
+                    comma == std::string::npos ? raw.size() : comma;
+                if (end > pos) {
+                    try {
+                        const int64_t gid = std::stoll(raw.substr(pos, end - pos));
+                        if (gid > 0) out.group_gids.push_back(gid);
+                    } catch (...) {
+                    }
+                }
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            continue;
+        }
         if (field.size() > 2 && field[0] == 'h' && field[1] == ':') {
             const size_t pos = field.rfind(':');
             if (pos == std::string::npos || pos <= 2) continue;
@@ -812,6 +835,38 @@ co::Task<int64_t> RedisStore::CountSpecialSeqsAfter(SeriesWork* cur,
     const CmdResult r = co_await Exec(cur, &cmd);
     if (!r.ok || !r.reply.is_integer()) co_return 0;
     co_return r.reply.integer();
+}
+
+
+co::Task<bool> RedisStore::SaveUserGroups(SeriesWork* cur, int64_t user_id,
+                                          const std::vector<int64_t>& gids) {
+    if (user_id <= 0) co_return false;
+    std::string joined;
+    for (int64_t gid : gids) {
+        if (gid <= 0) continue;
+        if (!joined.empty()) joined += ",";
+        joined += std::to_string(gid);
+    }
+    const Cmd cmd{"HSET", {ReadCacheKey(user_id), "_groups", joined,
+                           "_groups_loaded", "1"}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    co_return r.ok;
+}
+
+co::Task<bool> RedisStore::InvalidateUserGroupCache(
+    SeriesWork* cur, std::vector<int64_t> user_ids) {
+    std::sort(user_ids.begin(), user_ids.end());
+    user_ids.erase(std::unique(user_ids.begin(), user_ids.end()),
+                   user_ids.end());
+    std::vector<std::string> keys;
+    keys.reserve(user_ids.size());
+    for (int64_t uid : user_ids) {
+        if (uid > 0) keys.push_back(ReadCacheKey(uid));
+    }
+    if (keys.empty()) co_return true;
+    const Cmd cmd{"DEL", std::move(keys)};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    co_return r.ok;
 }
 
 }  // namespace zvcast

@@ -146,6 +146,7 @@ co::Task<void> HttpApiServer::handleGroupCreate(RequestContextPtr ctx) {
         co_return;
     }
     if (deps_.group_cache) deps_.group_cache->Invalidate(gid);
+    co_await deps_.redis->InvalidateUserGroupCache(series, ids);
     JsonObj data;
     data.I64("group_id", gid)
         .I64("gid", gid)
@@ -228,6 +229,7 @@ co::Task<void> HttpApiServer::handleGroupInvite(RequestContextPtr ctx) {
         }
     }
     if (deps_.group_cache) deps_.group_cache->Invalidate(gid);
+    co_await deps_.redis->InvalidateUserGroupCache(series, ids);
     JsonObj data;
     data.I64("group_id", gid).I64("gid", gid).I64("join_seq", join_seq);
     finish_json(ctx, 0, "ok", data.Dump());
@@ -301,6 +303,7 @@ co::Task<void> HttpApiServer::handleGroupRemoveMember(RequestContextPtr ctx) {
         co_return;
     }
     if (deps_.group_cache) deps_.group_cache->Invalidate(gid);
+    co_await deps_.redis->InvalidateUserGroupCache(series, {target});
     finish_json(ctx, 0, "ok");
 }
 
@@ -398,6 +401,7 @@ co::Task<void> HttpApiServer::handleGroupLeave(RequestContextPtr ctx) {
         }
     }
     if (deps_.group_cache) deps_.group_cache->Invalidate(gid);
+    co_await deps_.redis->InvalidateUserGroupCache(series, {user_id});
     finish_json(ctx, 0, "ok");
 }
 
@@ -435,6 +439,16 @@ co::Task<void> HttpApiServer::handleGroupDisband(RequestContextPtr ctx) {
         finish_error(ctx, 403, "forbidden: only owner can disband group");
         co_return;
     }
+    std::vector<int64_t> member_ids;
+    {
+        auto [mok, ids, merr] =
+            co_await co::Await<bool, std::vector<int64_t>, std::string>(
+                [&](auto done) {
+                    deps_.groups->ListMemberIds(series, gid, std::move(done));
+                });
+        if (mok) member_ids = std::move(ids);
+        (void)merr;
+    }
     auto [dok, derr] = co_await co::Await<bool, std::string>([&](auto done) {
         deps_.groups->DeleteAllMembers(series, gid, std::move(done));
     });
@@ -454,6 +468,7 @@ co::Task<void> HttpApiServer::handleGroupDisband(RequestContextPtr ctx) {
                                          std::move(done));
     });
     if (deps_.group_cache) deps_.group_cache->Invalidate(gid);
+    co_await deps_.redis->InvalidateUserGroupCache(series, member_ids);
     finish_json(ctx, 0, "ok");
 }
 

@@ -51,6 +51,9 @@ class RedisStore {
         HiddenMap hidden;
         bool reads_loaded{false};
         bool hidden_loaded{false};
+        // 群成员关系存在性缓存（gid 列表；非空时 sync 仍查 MySQL 拿最新 join_seq/水位）
+        bool groups_loaded{false};
+        std::vector<int64_t> group_gids;
     };
 
     struct Options {
@@ -145,6 +148,12 @@ class RedisStore {
                                    const HiddenMap& hidden);
     co::Task<bool> AddHiddenCache(SeriesWork* cur, int64_t user_id,
                                   std::string session_id, int64_t msg_seq);
+    // 用户所在群列表缓存（存在 read:<uid> HASH 的 _groups 字段）：空列表可直接
+    // 跳过 sync 的群查询；写路径（建群/邀请/移除/退群/解散）批量 DEL 失效。
+    co::Task<bool> SaveUserGroups(SeriesWork* cur, int64_t user_id,
+                                  const std::vector<int64_t>& gids);
+    co::Task<bool> InvalidateUserGroupCache(SeriesWork* cur,
+                                            std::vector<int64_t> user_ids);
 
     // 管理员标记（登录/注册时按 admin_accounts 写入；Logic 召回时检查）。
     co::Task<bool> SetAdminFlag(SeriesWork* cur, int64_t user_id);
