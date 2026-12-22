@@ -48,6 +48,25 @@ CREATE TABLE IF NOT EXISTS `message` (
   PRIMARY KEY (`session_id`, `msg_seq`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- 聊天室（订阅 + 在线投递）。room_id 为自增主键。
+CREATE TABLE IF NOT EXISTS `room` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `name` VARCHAR(64) NOT NULL DEFAULT '',
+  `description` VARCHAR(255) NOT NULL DEFAULT '',
+  `owner_id` BIGINT NOT NULL,
+  `max_members` INT NOT NULL DEFAULT 0,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `room_member` (
+  `room_id` BIGINT NOT NULL,
+  `user_id` BIGINT NOT NULL,
+  `joined_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`room_id`, `user_id`),
+  KEY `idx_user` (`user_id`, `room_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- 群资料与持久成员。type=1 的会话 session_id = group:{gid}，room_id = gid。
 CREATE TABLE IF NOT EXISTS `group_info` (
   `gid` BIGINT NOT NULL AUTO_INCREMENT,

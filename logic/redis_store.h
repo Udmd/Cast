@@ -167,7 +167,7 @@ class RedisStore {
     // 撤回计数辅助：special:<sid> ZSET 记录被撤回原消息序号与撤回控制消息序号
     // （它们不计入未读）；recall:user:<uid> SET 标记该用户有撤回的会话。
     co::Task<bool> RecordRecallSeqs(SeriesWork* cur, std::string session_id,
-                                    int64_t user1, int64_t user2,
+                                    std::vector<int64_t> user_ids,
                                     int64_t target_seq, int64_t control_seq);
     co::Task<std::optional<std::vector<std::string>>> GetRecallSessions(
         SeriesWork* cur, int64_t user_id);

@@ -26,46 +26,6 @@ export async function listSingleSessions(auth?: AuthOption): Promise<SingleSessi
   });
 }
 
-export interface RawGroupInfo {
-  group_id: number;
-  gid?: number;
-  name: string;
-  owner_id: number;
-  member_count: number;
-  created_at?: number;
-}
-
-export async function fetchGroupInfo(groupId: number, auth?: AuthOption) {
-  const raw = await post<RawGroupInfo>('/api/group/info', { group_id: groupId }, auth);
-  return {
-    groupId: Number(raw.group_id || raw.gid || groupId),
-    name: raw.name || `群聊 ${groupId}`,
-    ownerId: Number(raw.owner_id) || 0,
-    memberCount: Number(raw.member_count) || 0,
-  };
-}
-
-export interface RawGroupMember {
-  user_id: number;
-  name: string;
-  role: number;
-  join_seq: number;
-}
-
-export async function fetchGroupMembers(
-  groupId: number,
-  cursor = 0,
-  limit = 200,
-  auth?: AuthOption,
-): Promise<RawGroupMember[]> {
-  const raw = await post<{ members?: RawGroupMember[] }>(
-    '/api/group/members',
-    { group_id: groupId, cursor, limit },
-    auth,
-  );
-  return raw.members ?? [];
-}
-
 /** 查询用户公开信息（用于没有会话记录时显示对方名字） */
 export async function fetchUserInfo(userId: number, auth?: AuthOption) {
   const raw = await post<{ user_id: number; name: string }>(

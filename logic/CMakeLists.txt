@@ -24,7 +24,9 @@ add_executable(logic_server
   http_handlers_message.cpp
   http_handlers_sync.cpp
   http_handlers_group.cpp
+  http_handlers_chatroom.cpp
   group_dao.cpp
+  room_dao.cpp
   user_dao.cpp
   session_dao.cpp
   message_dao.cpp

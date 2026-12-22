@@ -9,6 +9,7 @@
 #include "logging.h"
 #include "message_dao.h"
 #include "redis_store.h"
+#include "room_dao.h"
 #include "session_dao.h"
 #include "signal_handler.h"
 #include "srpc_service.h"
@@ -114,6 +115,7 @@ int RunLogic(const Config& cfg) {
     UserSessionStateDao state_dao(mysql_url);
     GroupDao group_dao(mysql_url);
     GroupCache group_cache;
+    RoomDao room_dao(mysql_url);
 
     // RPC 与 HTTP 共用同一套 Redis / Kafka / DAO；Logic 进程本身无状态。
     LogicSrpcService rpc(&redis, &producer, &message_dao, &group_dao,
@@ -126,7 +128,7 @@ int RunLogic(const Config& cfg) {
     HttpApiServer http(
         static_cast<uint16_t>(cfg.http_port),
         {&redis, &user_dao, &session_dao, &message_dao, &state_dao, &producer,
-         &group_dao, &group_cache},
+         &group_dao, &group_cache, &room_dao},
         cfg);
     InstallSignalHandler();
     if (!http.start()) {

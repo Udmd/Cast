@@ -213,15 +213,14 @@ redis.call('SET', key, table.concat(lines, '\n'))
 return found and 1 or 2
 )lua";
 
-// 撤回序号登记：KEYS[1]=special:<sid>, KEYS[2]/[3]=recall:user:<uid1>/<uid2>
+// 撤回序号登记：KEYS[1]=special:<sid>, KEYS[2..n]=recall:user:<uid>（单聊 2 个，群聊为全体成员）
 // ARGV[1]=target_seq, ARGV[2]=control_seq, ARGV[3]=session_id
 constexpr const char* kRecordRecallScript = R"lua(
 local special = KEYS[1]
 redis.call('ZADD', special, ARGV[1], ARGV[1])
 redis.call('ZADD', special, ARGV[2], ARGV[2])
-redis.call('SADD', KEYS[2], ARGV[3])
-if KEYS[3] ~= KEYS[2] then
-  redis.call('SADD', KEYS[3], ARGV[3])
+for i = 2, #KEYS do
+  redis.call('SADD', KEYS[i], ARGV[3])
 end
 return 1
 )lua";
@@ -783,23 +782,30 @@ co::Task<bool> RedisStore::TryAcquireThrottle(SeriesWork* cur, std::string key,
 
 co::Task<bool> RedisStore::RecordRecallSeqs(SeriesWork* cur,
                                             std::string session_id,
-                                            int64_t user1, int64_t user2,
+                                            std::vector<int64_t> user_ids,
                                             int64_t target_seq,
                                             int64_t control_seq) {
     if (session_id.empty() || target_seq <= 0 || control_seq <= 0) {
         co_return false;
     }
-    const std::string ukey1 = user1 > 0 ? RecallUserKey(user1) : std::string();
-    const std::string ukey2 = user2 > 0 ? RecallUserKey(user2) : ukey1;
-    const Cmd cmd{"EVAL",
-                  {kRecordRecallScript,
-                   "3",
-                   SpecialSeqKey(session_id),
-                   ukey1,
-                   ukey2,
-                   std::to_string(target_seq),
-                   std::to_string(control_seq),
-                   session_id}};
+    std::sort(user_ids.begin(), user_ids.end());
+    user_ids.erase(std::unique(user_ids.begin(), user_ids.end()),
+                   user_ids.end());
+    std::vector<std::string> args;
+    args.reserve(user_ids.size() + 5);
+    args.push_back(kRecordRecallScript);
+    args.push_back(std::to_string(user_ids.size() + 1));
+    args.push_back(SpecialSeqKey(session_id));
+    for (int64_t uid : user_ids) {
+        if (uid > 0) args.push_back(RecallUserKey(uid));
+    }
+    // 重新计算 numkeys：负数/0 已被过滤，避免与 keys 数量不一致
+    const size_t numkeys = args.size() - 2;
+    args[1] = std::to_string(numkeys);
+    args.push_back(std::to_string(target_seq));
+    args.push_back(std::to_string(control_seq));
+    args.push_back(session_id);
+    const Cmd cmd{"EVAL", std::move(args)};
     const CmdResult r = co_await Exec(cur, &cmd);
     if (!r.ok) {
         LOG_WARN("record recall seqs failed session={} target={} control={}",

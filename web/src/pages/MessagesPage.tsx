@@ -1,6 +1,6 @@
 import { useQueries, useQuery } from '@tanstack/react-query';
 import { Badge, Button, Tooltip } from 'antd';
-import { MessageCirclePlus, MessagesSquare, RefreshCw } from 'lucide-react';
+import { MessageCirclePlus, MessagesSquare, RefreshCw, Users } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { fetchUnread, listSingleSessions } from '../api/sessions';
@@ -14,6 +14,7 @@ import { CHAT_HOME, groupChatPath, parseId, userChatPath } from '../features/cha
 import { SingleConversation } from '../features/chat/SingleConversation';
 import { GroupConversation } from '../features/chat/GroupConversation';
 import { StartChatDialog } from '../features/chat/StartChatDialog';
+import { CreateGroupDialog } from '../features/chat/CreateGroupDialog';
 import { singleSessionId } from '../realtime/messages';
 import { useSession } from '../stores/auth-store';
 import { useChatStore } from '../stores/chat-store';
@@ -24,6 +25,7 @@ export function MessagesPage() {
   const session = useSession();
   const { peerId: peerParam, groupId: groupParam } = useParams();
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [groupDialogOpen, setGroupDialogOpen] = useState(false);
 
   const sessions = useQuery({
     queryKey: queryKeys.singleSessions,
@@ -71,6 +73,12 @@ export function MessagesPage() {
     </Button>
   );
 
+  const groupButton = (
+    <Button icon={<Users size={16} />} onClick={() => setGroupDialogOpen(true)}>
+      发起群聊
+    </Button>
+  );
+
   let main;
   if (groupParam) {
     main = validGroup ? (
@@ -83,8 +91,13 @@ export function MessagesPage() {
       <EmptyState
         icon={<MessagesSquare size={24} />}
         title="选择一个会话"
-        description="从左侧选择会话，或输入对方 UID 发起私聊"
-        action={startButton}
+        description="从左侧选择会话，或发起私聊 / 群聊"
+        action={
+          <span className="empty-actions">
+            {startButton}
+            {groupButton}
+          </span>
+        }
       />
     );
   } else if (validPeer) {
@@ -124,6 +137,14 @@ export function MessagesPage() {
                   onClick={() => setDialogOpen(true)}
                 />
               </Tooltip>
+              <Tooltip title="发起群聊">
+                <Button
+                  size="small"
+                  aria-label="新建群聊"
+                  icon={<Users size={16} />}
+                  onClick={() => setGroupDialogOpen(true)}
+                />
+              </Tooltip>
             </span>
           </div>
         </div>
@@ -132,7 +153,16 @@ export function MessagesPage() {
         ) : sessions.error ? (
           <ErrorState error={sessions.error} onRetry={() => void sessions.refetch()} />
         ) : entries.length === 0 ? (
-          <EmptyState title="还没有会话" description="点右上角发起私聊" action={startButton} />
+          <EmptyState
+            title="还没有会话"
+            description="发起私聊或创建一个群聊"
+            action={
+              <span className="empty-actions">
+                {startButton}
+                {groupButton}
+              </span>
+            }
+          />
         ) : (
           <ConversationList
             entries={entries}
@@ -147,6 +177,11 @@ export function MessagesPage() {
       <StartChatDialog
         open={dialogOpen}
         onClose={() => setDialogOpen(false)}
+        selfId={session.userId}
+      />
+      <CreateGroupDialog
+        open={groupDialogOpen}
+        onClose={() => setGroupDialogOpen(false)}
         selfId={session.userId}
       />
     </div>

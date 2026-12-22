@@ -70,6 +70,20 @@ describe('parseFrame', () => {
     });
   });
 
+  it('parses group recall frames', () => {
+    expect(
+      parseFrame(
+        '{"type":"recall","session_id":"group:23","msg_id":"group:23-12","msg_seq":11,"recall_msg_seq":11,"new_msg_seq":12,"from_user_id":7,"create_time":456,"to_user_id":0}',
+      ),
+    ).toMatchObject({
+      type: 'recall',
+      sessionId: 'group:23',
+      seq: 12,
+      recallMsgSeq: 11,
+      fromUserId: 7,
+    });
+  });
+
   it('parses read_receipt and typing frames', () => {
     expect(
       parseFrame('{"type":"read_receipt","session_id":"single:1:2","reader":2,"read_seq":7}'),

@@ -302,20 +302,61 @@ co::Task<void> LogicHandler::HandleRecall(SeriesWork* series,
                                           const UpstreamMessageRequest* req,
                                           UpstreamMessageReply* resp) {
     const UserId from{req->from_user_id()};
-    const std::string session_id = req->session_id();
+    std::string session_id = req->session_id();
     const int64_t target_seq = req->msg_seq();
-    if (!from.valid() || target_seq <= 0 || session_id.empty()) {
+    if (!from.valid() || target_seq <= 0) {
         SetError(resp->mutable_error(), 3001, "message not found");
         co_return;
     }
-    const auto peers = ParseSingleSessionPeers(session_id);
-    if (!peers || (from != peers->low && from != peers->high)) {
-        SetError(resp->mutable_error(), 3002,
-                 "not allowed: not a session member");
+
+    // 识别群聊 / 单聊：群聊按 group_member 校验成员，扇出到全体当前成员；
+    // 单聊保持原逻辑（会话对端 + 发送方自己的其它连接）。
+    bool is_group = false;
+    int64_t gid = req->group_id();
+    if (gid > 0) {
+        is_group = true;
+        if (session_id.empty()) session_id = MakeGroupSessionId(gid);
+    } else if (req->scene() == SCENE_GROUP) {
+        if (auto parsed = ParseGroupSessionId(session_id)) {
+            gid = *parsed;
+            is_group = true;
+        } else {
+            SetError(resp->mutable_error(), 5001, "group not found or invalid");
+            co_return;
+        }
+    } else if (auto parsed = ParseGroupSessionId(session_id)) {
+        gid = *parsed;
+        is_group = true;
+    }
+    if (session_id.empty()) {
+        SetError(resp->mutable_error(), 3001, "message not found");
         co_return;
     }
-    const UserId peer{from == peers->low ? peers->high.value()
+
+    std::vector<int64_t> group_members;
+    UserId peer{0};
+    if (is_group) {
+        auto members = co_await LoadGroupMembers(series, gid);
+        if (!members) {
+            SetError(resp->mutable_error(), 5001, "group not found");
+            co_return;
+        }
+        if (std::find(members->begin(), members->end(), from.value()) ==
+            members->end()) {
+            SetError(resp->mutable_error(), 5001, "not a member of group");
+            co_return;
+        }
+        group_members = std::move(*members);
+    } else {
+        const auto peers = ParseSingleSessionPeers(session_id);
+        if (!peers || (from != peers->low && from != peers->high)) {
+            SetError(resp->mutable_error(), 3002,
+                     "not allowed: not a session member");
+            co_return;
+        }
+        peer = UserId{from == peers->low ? peers->high.value()
                                          : peers->low.value()};
+    }
     const int64_t now_ms = NowMs();
 
     // 1. 查目标消息：先热窗口（未落盘也可见），再回源 MySQL。
@@ -393,15 +434,30 @@ co::Task<void> LogicHandler::HandleRecall(SeriesWork* series,
     cm.set_client_msg_id(req->client_msg_id());
     cm.set_content_json(BuildRecallContentJson(
         session_id, recall_msg_id, msg_seq, target_seq, from.value(),
-        peer.value(), now_ms));
+        is_group ? 0 : peer.value(), now_ms));
     cm.set_recall_msg_seq(target_seq);
     cm.set_recall_target_sender_id(target.sender_id);
     cm.set_recall_target_msg_type(target.msg_type);
     cm.set_recall_target_timestamp_ms(target.timestamp_ms);
     cm.set_recall_target_client_msg_id(target.client_msg_id);
 
-    PushToCometRequest record =
-        BuildRecord(*req, cm, session_id, from.value(), peer.value());
+    PushToCometRequest record;
+    if (is_group) {
+        record.set_kind(PUSH_KIND_MESSAGE);
+        *record.mutable_message() = cm;
+        record.set_scene(SCENE_GROUP);
+        record.set_to_user_id(0);
+        record.set_src_comet_id(req->comet_id());
+        record.set_src_conn_id(req->conn_id());
+        for (int64_t uid : group_members) {
+            if (uid <= 0) continue;
+            auto* t = record.add_targets();
+            t->set_user_id(uid);
+            if (uid == from.value()) t->set_from_self(true);
+        }
+    } else {
+        record = BuildRecord(*req, cm, session_id, from.value(), peer.value());
+    }
     std::string payload;
     if (!record.SerializeToString(&payload)) {
         SetError(resp->mutable_error(), 500, "serialize kafka record failed");
@@ -420,15 +476,23 @@ co::Task<void> LogicHandler::HandleRecall(SeriesWork* series,
         LOG_WARN("MarkHotMessageRecalled failed session={} seq={}", session_id,
                  target_seq);
     }
-    if (!co_await redis_->AddHotMessage(series, session_id, msg_seq,
-                                        HotMessageToJson(cm), from.value(),
-                                        peer.value(), now_ms)) {
+    if (!co_await redis_->AddHotMessage(
+            series, session_id, msg_seq, HotMessageToJson(cm), from.value(),
+            is_group ? 0 : peer.value(), now_ms)) {
         LOG_WARN("AddHotMessage recall failed session={} seq={}", session_id,
                  msg_seq);
     }
     // 登记原消息序号 + 控制消息序号：它们都不计入未读（撤回后对端未读 -1）。
-    co_await redis_->RecordRecallSeqs(series, session_id, from.value(),
-                                      peer.value(), target_seq, msg_seq);
+    // 群聊需要为当前全体成员标记该会话有撤回，sync 才会做未读扣减。
+    std::vector<int64_t> recall_users;
+    if (is_group) {
+        recall_users = group_members;
+    } else {
+        recall_users = {from.value(), peer.value()};
+    }
+    co_await redis_->RecordRecallSeqs(series, session_id,
+                                      std::move(recall_users), target_seq,
+                                      msg_seq);
 
     // 5. 走正常 Kafka 发号链路（Push 组推实时帧，Persist 组落盘并更新原消息）。
     const bool sent = co_await co::Await<bool>([&](auto done) {

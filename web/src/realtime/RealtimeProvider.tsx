@@ -63,14 +63,19 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
           const sessionRow = queryClient
             .getQueryData<SingleSession[]>(queryKeys.singleSessions)
             ?.find((item) => item.sessionId === frame.sessionId);
+          const isGroup = frame.type === 'group_chat';
           const fromName =
             useChatStore.getState().names[frame.fromUserId] ??
-            sessionRow?.peerName ??
+            (isGroup ? `用户 ${frame.fromUserId}` : sessionRow?.peerName) ??
             `用户 ${frame.fromUserId}`;
+          const title =
+            isGroup && sessionRow
+              ? `${sessionRow.peerName} · ${fromName} 发来新消息`
+              : `${fromName} 发来新消息`;
           notification.open({
             key: frame.sessionId,
             icon: <MessageCircle size={20} color="var(--accent)" />,
-            message: `${fromName} 发来新消息`,
+            message: title,
             description: frame.text,
             onClick: () => {
               notification.destroy(frame.sessionId);

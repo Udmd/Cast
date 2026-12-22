@@ -5,6 +5,7 @@
 #include "group_dao.h"
 #include "message_dao.h"
 #include "net/http_server_lite.h"
+#include "room_dao.h"
 #include "redis_store.h"
 #include "session_dao.h"
 #include "user_dao.h"
@@ -38,6 +39,7 @@ class HttpApiServer {
         KafkaProducer* producer{nullptr};  // mark_read 推 read_sync 事件
         GroupDao* groups{nullptr};
         GroupCache* group_cache{nullptr};
+        RoomDao* rooms{nullptr};
     };
 
     HttpApiServer(uint16_t port, Deps deps, const Config& config);
@@ -67,6 +69,8 @@ class HttpApiServer {
     co::Task<void> handleGroupDisband(RequestContextPtr ctx);
     co::Task<void> handleGroupInfo(RequestContextPtr ctx);
     co::Task<void> handleGroupMembers(RequestContextPtr ctx);
+    // 聊天室
+    co::Task<void> handleChatroomCreate(RequestContextPtr ctx);
 
     // 从 Authorization: Bearer <token> 取 token 查 Redis。失败已回 401，返回 0。
     co::Task<int64_t> Authenticate(RequestContextPtr ctx);

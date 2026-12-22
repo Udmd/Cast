@@ -6,11 +6,13 @@ interface ChatHeaderProps {
   avatar: ReactNode;
   title: ReactNode;
   subtitle?: ReactNode;
+  /** 右侧操作区（如群资料 / 群成员） */
+  actions?: ReactNode;
   /** 窄屏下返回会话列表 */
   onBack?: () => void;
 }
 
-export function ChatHeader({ avatar, title, subtitle, onBack }: ChatHeaderProps) {
+export function ChatHeader({ avatar, title, subtitle, actions, onBack }: ChatHeaderProps) {
   return (
     <header className="chat-header">
       {onBack ? (
@@ -27,6 +29,7 @@ export function ChatHeader({ avatar, title, subtitle, onBack }: ChatHeaderProps)
         <h2>{title}</h2>
         {subtitle ? <span>{subtitle}</span> : null}
       </div>
+      {actions ? <div className="chat-header-actions">{actions}</div> : null}
     </header>
   );
 }

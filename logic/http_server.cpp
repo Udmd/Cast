@@ -215,6 +215,8 @@ void HttpApiServer::onRequest(const RequestContextPtr& ctx) {
         {"/api/group/info", &HttpApiServer::handleGroupInfo},
         {"/api/group/members", &HttpApiServer::handleGroupMembers},
         {"/api/group/member_list", &HttpApiServer::handleGroupMembers},
+        {"/api/chatroom/create", &HttpApiServer::handleChatroomCreate},
+        {"/api/admin/chatroom/create", &HttpApiServer::handleChatroomCreate},
     };
     const auto it = kRoutes.find(ctx->path);
     if (it == kRoutes.end()) {

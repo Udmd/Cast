@@ -414,3 +414,99 @@
   color: var(--text-3);
   font-size: 11px;
 }
+
+/* ---------- 群资料抽屉 ---------- */
+.chat-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.empty-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+}
+
+.group-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.group-summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.group-summary-main h3 {
+  margin: 0 0 4px;
+  font-size: 16px;
+}
+
+.group-summary-main p {
+  margin: 2px 0;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.group-section h4 {
+  margin: 0 0 10px;
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.group-invite {
+  display: flex;
+  gap: 8px;
+}
+
+.group-members-section .state-panel {
+  min-height: 160px;
+  padding: 16px 0;
+}
+
+.group-member-list {
+  margin: 0 0 10px;
+  padding: 0;
+  list-style: none;
+}
+
+.group-member-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.group-member-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.group-member-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.group-member-name .ant-tag {
+  margin-inline-end: 0;
+}
+
+.group-danger-zone {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}

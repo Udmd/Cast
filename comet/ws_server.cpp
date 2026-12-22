@@ -361,6 +361,10 @@ void WsServer::HandleText(ConnToken token, int64_t user_id,
                                          400));
         return;
     }
+    if ((is_recall || is_delete) && meta.session_id.empty() &&
+        meta.group_id > 0) {
+        meta.session_id = "group:" + std::to_string(meta.group_id);
+    }
     if ((is_recall || is_delete) &&
         (meta.session_id.empty() || meta.msg_seq <= 0)) {
         SendText(token, MakeWsErrorFrame(meta.client_msg_id,
@@ -381,6 +385,7 @@ void WsServer::HandleText(ConnToken token, int64_t user_id,
         req.set_kind(UPSTREAM_RECALL);
         req.set_session_id(meta.session_id);
         req.set_msg_seq(meta.msg_seq);
+        if (meta.session_id.starts_with("group:")) req.set_scene(SCENE_GROUP);
     } else if (is_delete) {
         req.set_kind(UPSTREAM_DELETE);
         req.set_session_id(meta.session_id);
