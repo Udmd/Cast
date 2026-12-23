@@ -116,4 +116,24 @@ void UserDao::GetUserNamesByIds(SeriesWork* cur, std::vector<int64_t> ids,
         });
 }
 
+void UserDao::UpdatePasswordHash(SeriesWork* cur, int64_t user_id,
+                                 const std::string& password_hash,
+                                 UpdateDone cb) {
+    if (mysql_url_.empty() || user_id <= 0 || password_hash.empty()) {
+        if (cb) cb(false, "invalid arguments");
+        return;
+    }
+    push_mysql_query(
+        cur, mysql_url_, sql::user::UpdatePasswordHash(user_id, password_hash),
+        [cb = std::move(cb)](WFMySQLTask*, const MySQLQueryResult& r) {
+            if (!cb) return;
+            if (!r.success) {
+                cb(false, r.error_msg.empty() ? "update password hash failed"
+                                              : r.error_msg);
+                return;
+            }
+            cb(true, {});
+        });
+}
+
 }  // namespace zvcast

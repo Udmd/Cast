@@ -106,6 +106,30 @@ LogicHandler::LogicHandler(RedisStore* redis, KafkaProducer* producer,
     if (comet_addrs_.empty()) {
         comet_addrs_.emplace("comet-1", "127.0.0.1:9205");
     }
+    if (cfg.rate_limit_enabled) {
+        send_user_spec_ = ParseRateSpec(cfg.send_rate_per_user);
+        send_room_spec_ = ParseRateSpec(cfg.send_rate_per_room);
+    }
+}
+
+bool LogicHandler::AllowSend(int64_t uid, const std::string& session_id) {
+    if (!send_user_spec_.enabled && !send_room_spec_.enabled) return true;
+    const int64_t now_ms = SteadyNowMs();
+    if (send_user_spec_.enabled) {
+        std::string key = "u:";
+        key += std::to_string(uid);
+        const RateDecision d =
+            send_limiter_.Allow(key, send_user_spec_, now_ms);
+        if (!d.allowed) return false;
+    }
+    if (send_room_spec_.enabled) {
+        std::string key = "r:";
+        key += session_id;
+        const RateDecision d =
+            send_limiter_.Allow(key, send_room_spec_, now_ms);
+        if (!d.allowed) return false;
+    }
+    return true;
 }
 
 bool LogicHandler::IsAdminUid(int64_t uid) const {
@@ -168,6 +192,12 @@ co::Task<void> LogicHandler::SendChat(SeriesWork* series,
         co_return;
     }
     const std::string session_id = MakeSingleSessionId(from, to);
+
+    // 限流判定必须在 INCR 发号之前：超限不占用 session 序号。
+    if (!AllowSend(from.value(), session_id)) {
+        SetError(resp->mutable_error(), 1007, "rate limit exceeded: send too fast");
+        co_return;
+    }
 
     // 1. 发号：会话内单调递增，Redis INCR 是唯一权威源。
     const int64_t msg_seq = co_await redis_->IncrSessionSeq(series, session_id);
@@ -252,6 +282,10 @@ co::Task<void> LogicHandler::SendGroupChat(SeriesWork* series,
         co_return;
     }
     const std::string session_id = MakeGroupSessionId(gid);
+    if (!AllowSend(from.value(), session_id)) {
+        SetError(resp->mutable_error(), 1007, "rate limit exceeded: send too fast");
+        co_return;
+    }
     const int64_t msg_seq = co_await redis_->IncrSessionSeq(series, session_id);
     if (msg_seq <= 0) {
         SetError(resp->mutable_error(), 500, "allocate msg_seq failed");
@@ -418,6 +452,10 @@ co::Task<void> LogicHandler::HandleRecall(SeriesWork* series,
     }
 
     // 3. 校验通过后才占号：撤回本身是一条控制消息，拿一个新的 msg_seq。
+    if (!AllowSend(from.value(), session_id)) {
+        SetError(resp->mutable_error(), 1007, "rate limit exceeded: send too fast");
+        co_return;
+    }
     const int64_t msg_seq = co_await redis_->IncrSessionSeq(series, session_id);
     if (msg_seq <= 0) {
         SetError(resp->mutable_error(), 500, "allocate msg_seq failed");

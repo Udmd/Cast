@@ -5,6 +5,7 @@
 #include "group_dao.h"
 #include "message_dao.h"
 #include "net/http_server_lite.h"
+#include "rate_limit.h"
 #include "room_dao.h"
 #include "redis_store.h"
 #include "session_dao.h"
@@ -85,9 +86,27 @@ class HttpApiServer {
     co::Task<void> IssueToken(RequestContextPtr ctx, int64_t user_id,
                               std::string name, const std::string& account);
 
+    // 限流中间件：规则匹配 / 令牌桶判定 / 用户维度异步认证后分发。
+    bool CheckRateRules(const RequestContextPtr& ctx,
+                        const std::vector<size_t>& indices, int64_t user_id);
+    std::string RateRuleKey(const RequestContextPtr& ctx, size_t idx,
+                            int64_t user_id) const;
+    co::Task<void> DispatchWithUserRateLimit(RequestContextPtr ctx,
+                                             Handler handler,
+                                             std::vector<size_t> indices);
+
     Deps deps_;
     int sync_max_messages_{100};  // /api/sync 每会话最多返回条数
     int group_max_members_{500};
+    int password_iterations_{100000};   // PBKDF2 当前迭代次数
+    std::string dummy_password_hash_;   // 账号不存在时做等价校验耗时
+    bool rate_limit_enabled_{true};
+    bool rate_limit_redis_global_{false};
+    std::vector<HttpRateRule> rate_rules_;
+    ShardedRateLimiter http_rate_limiter_;
+    std::string trusted_proxies_;
+    int login_fail_max_{5};
+    int login_lock_seconds_{300};
     std::set<int64_t> admin_ids_;
     std::set<std::string> admin_accounts_;
     ::zvcast::net::HttpServerLite server_;  // workflow HTTP 监听

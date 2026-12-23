@@ -23,6 +23,8 @@ struct RequestContext {
     HttpMethod method{HttpMethod::kInvalid};
     std::string path;   // 不含 query；process 返回后原始 URI 可能失效，所以拷出来
     std::string body;   // 请求体拷贝
+    std::string peer_ip;    // 直接 TCP 对端 IP
+    std::string client_ip;  // 按 trusted_proxies 解析后的客户端 IP
     std::vector<std::pair<std::string, std::string>> headers;  // 业务用到的少量头
     bool response_committed{false};  // finish_http 只生效一次
     int status_code{200};

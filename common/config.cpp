@@ -63,6 +63,20 @@ static int ParseIntOr(const std::string& key, const std::string& value,
     }
 }
 
+static bool ParseBoolOr(const std::string& key, const std::string& value,
+                        bool default_value) {
+    std::string v(value);
+    for (char& c : v) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (v == "1" || v == "true" || v == "yes" || v == "on") return true;
+    if (v == "0" || v == "false" || v == "no" || v == "off") return false;
+    LOG_WARN(
+        "LoadConfig: invalid boolean for key '{}', value='{}', fallback to {}",
+        key, value, default_value ? "true" : "false");
+    return default_value;
+}
+
 Config LoadConfig(const std::string& path) {
     Config cfg;  // 默认值全部在 Config 成员初始化里
 
@@ -169,6 +183,29 @@ Config LoadConfig(const std::string& path) {
             cfg.handler_threads = as_int(cfg.handler_threads);
         else if (key == "compute_threads")
             cfg.compute_threads = as_int(cfg.compute_threads);
+        else if (key == "password_pbkdf2_iterations")
+            cfg.password_pbkdf2_iterations =
+                as_int(cfg.password_pbkdf2_iterations);
+        else if (key == "rate_limit_enabled")
+            cfg.rate_limit_enabled =
+                ParseBoolOr(key, value, cfg.rate_limit_enabled);
+        else if (key == "rate_limit_redis_global")
+            cfg.rate_limit_redis_global =
+                ParseBoolOr(key, value, cfg.rate_limit_redis_global);
+        else if (key == "rate_limit_rules")
+            cfg.rate_limit_rules = value;
+        else if (key == "login_fail_max")
+            cfg.login_fail_max = as_int(cfg.login_fail_max);
+        else if (key == "login_lock_seconds")
+            cfg.login_lock_seconds = as_int(cfg.login_lock_seconds);
+        else if (key == "trusted_proxies")
+            cfg.trusted_proxies = value;
+        else if (key == "ws_handshake_per_ip_rate")
+            cfg.ws_handshake_per_ip_rate = value;
+        else if (key == "send_rate_per_user")
+            cfg.send_rate_per_user = value;
+        else if (key == "send_rate_per_room")
+            cfg.send_rate_per_room = value;
         else if (key == "cors_allow_origin")
             cfg.cors_allow_origin = value;
         else if (key == "log_level")

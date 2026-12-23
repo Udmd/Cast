@@ -85,6 +85,18 @@ std::string HotKey(const std::string& sid) { return "hotmsg:" + sid; }
 std::string HotUserKey(int64_t uid) { return fmt::format("hot:user:{}", uid); }
 std::string ReadCacheKey(int64_t uid) { return fmt::format("read:{}", uid); }
 std::string AdminKey(int64_t uid) { return fmt::format("admin:{}", uid); }
+std::string LoginFailAccountKey(const std::string& account) {
+    return "login:fail:acct:" + account;
+}
+std::string LoginLockAccountKey(const std::string& account) {
+    return "login:lock:acct:" + account;
+}
+std::string LoginFailIpKey(const std::string& ip) {
+    return "login:fail:ip:" + ip;
+}
+std::string LoginLockIpKey(const std::string& ip) {
+    return "login:lock:ip:" + ip;
+}
 std::string SpecialSeqKey(const std::string& sid) {
     return "special:" + sid;
 }
@@ -211,6 +223,57 @@ if maxn > 0 and #lines > maxn then
 end
 redis.call('SET', key, table.concat(lines, '\n'))
 return found and 1 or 2
+)lua";
+
+// 多实例全局令牌桶：KEYS[1]=限流 key；ARGV[1]=burst, ARGV[2]=rate/s, ARGV[3]=idle ttl ms
+constexpr const char* kRateLimitScript = R"lua(
+local key = KEYS[1]
+local burst = tonumber(ARGV[1])
+local rate = tonumber(ARGV[2])
+local ttl = tonumber(ARGV[3])
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local data = redis.call('HMGET', key, 'tokens', 'last')
+local tokens = tonumber(data[1])
+local last = tonumber(data[2])
+if not tokens or not last then
+  tokens = burst
+  last = now
+elseif now > last then
+  tokens = math.min(burst, tokens + (now - last) / 1000.0 * rate)
+  last = now
+end
+local allowed = 0
+local retry = 0
+if tokens >= 1.0 then
+  tokens = tokens - 1.0
+  allowed = 1
+else
+  retry = math.ceil((1.0 - tokens) / rate * 1000.0)
+  if retry < 1 then retry = 1 end
+end
+redis.call('HSET', key, 'tokens', tostring(tokens), 'last', tostring(last))
+redis.call('PEXPIRE', key, ttl)
+return {allowed, retry}
+)lua";
+
+// 登录失败计数 + 锁定：KEYS[1]/[2]=fail acct/ip，KEYS[3]/[4]=lock acct/ip
+// ARGV[1]=fail_max, ARGV[2]=lock_seconds, ARGV[3]=lock_until_ms
+constexpr const char* kLoginFailureScript = R"lua(
+local function bump(fail_key, lock_key)
+  local n = redis.call('INCR', fail_key)
+  if n == 1 then
+    redis.call('EXPIRE', fail_key, tonumber(ARGV[2]))
+  end
+  if n >= tonumber(ARGV[1]) then
+    redis.call('SET', lock_key, ARGV[3], 'EX', ARGV[2])
+    redis.call('DEL', fail_key)
+  end
+  return n
+end
+bump(KEYS[1], KEYS[3])
+bump(KEYS[2], KEYS[4])
+return 1
 )lua";
 
 // 撤回序号登记：KEYS[1]=special:<sid>, KEYS[2..n]=recall:user:<uid>（单聊 2 个，群聊为全体成员）
@@ -767,6 +830,97 @@ co::Task<bool> RedisStore::GetAdminFlag(SeriesWork* cur, int64_t user_id) {
     co_return r.reply.data().s == "1";
 }
 
+
+co::Task<std::optional<int64_t>> RedisStore::GetLoginLockRemaining(
+    SeriesWork* cur, const std::string& account, const std::string& ip,
+    int64_t now_ms) {
+    const std::string acct = account.empty() ? "-" : account;
+    const std::string ip_key = ip.empty() ? "-" : ip;
+    const Cmd cmd{"MGET", {LoginLockAccountKey(acct), LoginLockIpKey(ip_key)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
+    int64_t remaining = 0;
+    const size_t n = std::min<size_t>(r.reply.size(), 2);
+    for (size_t i = 0; i < n; ++i) {
+        int64_t until_ms = 0;
+        if (r.reply[i].is_string()) {
+            try {
+                until_ms = std::stoll(r.reply[i].data().s);
+            } catch (...) {
+                until_ms = 0;
+            }
+        } else if (r.reply[i].is_integer()) {
+            until_ms = r.reply[i].integer();
+        }
+        if (until_ms > now_ms) {
+            remaining = std::max(remaining, until_ms - now_ms);
+        }
+    }
+    co_return remaining;
+}
+
+co::Task<bool> RedisStore::RecordLoginFailure(SeriesWork* cur,
+                                              const std::string& account,
+                                              const std::string& ip,
+                                              int fail_max,
+                                              int lock_seconds,
+                                              int64_t now_ms) {
+    const std::string acct = account.empty() ? "-" : account;
+    const std::string ip_key = ip.empty() ? "-" : ip;
+    if (fail_max <= 0 || lock_seconds <= 0) co_return true;
+    const int64_t until_ms =
+        now_ms + static_cast<int64_t>(lock_seconds) * 1000;
+    const Cmd cmd{
+        "EVAL",
+        {kLoginFailureScript,
+         "4",
+         LoginFailAccountKey(acct),
+         LoginFailIpKey(ip_key),
+         LoginLockAccountKey(acct),
+         LoginLockIpKey(ip_key),
+         std::to_string(fail_max),
+         std::to_string(lock_seconds),
+         std::to_string(until_ms)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok) {
+        LOG_WARN("record login failure failed account={} ip={}", acct, ip_key);
+    }
+    co_return r.ok;
+}
+
+co::Task<bool> RedisStore::ResetLoginFailures(SeriesWork* cur,
+                                              const std::string& account,
+                                              const std::string& ip) {
+    const std::string acct = account.empty() ? "-" : account;
+    const std::string ip_key = ip.empty() ? "-" : ip;
+    const Cmd cmd{"DEL", {LoginFailAccountKey(acct), LoginFailIpKey(ip_key)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    co_return r.ok;
+}
+
+co::Task<std::optional<RedisStore::RateLimitDecision>>
+RedisStore::ConsumeRateLimit(SeriesWork* cur, std::string key, double burst,
+                             double rate_per_sec, int64_t idle_ttl_ms) {
+    if (key.empty() || burst <= 0.0 || rate_per_sec <= 0.0) {
+        co_return RateLimitDecision{true, 0};
+    }
+    if (idle_ttl_ms <= 0) idle_ttl_ms = 600000;
+    const Cmd cmd{"EVAL",
+                  {kRateLimitScript,
+                   "1",
+                   std::move(key),
+                   std::to_string(burst),
+                   std::to_string(rate_per_sec),
+                   std::to_string(idle_ttl_ms)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_array() || r.reply.size() < 2) {
+        co_return std::nullopt;
+    }
+    RateLimitDecision d;
+    d.allowed = r.reply[0].is_integer() && r.reply[0].integer() != 0;
+    d.retry_after_ms = r.reply[1].is_integer() ? r.reply[1].integer() : 1;
+    co_return d;
+}
 
 co::Task<bool> RedisStore::TryAcquireThrottle(SeriesWork* cur, std::string key,
                                               int ttl_seconds) {

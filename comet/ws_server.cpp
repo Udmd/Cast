@@ -11,6 +11,7 @@
 #include <thread>
 #include <utility>
 
+#include "ip_utils.h"
 #include "json_util.h"
 #include "logging.h"
 #include "logic_client.h"
@@ -79,6 +80,7 @@ struct WsServer::LoopSlot {
     std::atomic<uWS::App*> app{nullptr};    // Stop 时 defer close
     std::atomic<us_listen_socket_t*> listen_socket{nullptr};
     std::shared_ptr<ReadyGate> gate;  // Start 等待各 loop listen 完成
+    SingleRateLimiter handshake_limiter;  // 仅本 loop 线程访问，无锁
 };
 
 WsServer::WsServer() = default;
@@ -95,6 +97,18 @@ bool WsServer::Start(const Config& cfg, LogicClient* logic, ConnRegistry* regist
                                   .count());
 
     const int n = ResolveLoopCount(cfg_.comet_ws_loops);
+    handshake_spec_ = RateSpec{};
+    if (cfg_.rate_limit_enabled) {
+        handshake_spec_ = ParseRateSpec(cfg_.ws_handshake_per_ip_rate);
+        if (handshake_spec_.enabled && n > 0) {
+            // 每个 loop 独立纯内存桶，按 loop 数分摊配置速率/突发，使进程级
+            // 每 IP 新建连接速率接近配置值，同时不引入跨线程同步。
+            const double loops = static_cast<double>(n);
+            handshake_spec_.rate_per_sec /= loops;
+            handshake_spec_.burst =
+                std::max(1.0, handshake_spec_.burst / loops);
+        }
+    }
     auto gate = std::make_shared<ReadyGate>();
     loops_.reserve(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
@@ -440,7 +454,30 @@ void WsServer::ThreadMain(LoopSlot* slot) {
             .maxBackpressure = 64 * 1024,
             .sendPingsAutomatically = true,
             .upgrade =
-                [this, loop_index](auto* res, auto* req, auto* context) {
+                [this, loop_index, slot](auto* res, auto* req, auto* context) {
+                    // 每 IP 新建连接速率限制：在 upgrade 回调里纯内存判定，
+                    // 只访问本 loop 的 limiter，不跨线程。
+                    if (handshake_spec_.enabled) {
+                        const std::string peer_ip{
+                            res->getRemoteAddressAsText()};
+                        const std::string xff{
+                            req->getHeader("x-forwarded-for")};
+                        const std::string ip = ResolveClientIp(
+                            peer_ip, xff, cfg_.trusted_proxies);
+                        const std::string key =
+                            ip.empty() ? std::string("unknown") : ip;
+                        const RateDecision d = slot->handshake_limiter.Allow(
+                            key, handshake_spec_, SteadyNowMs());
+                        if (!d.allowed) {
+                            const int retry = RetryAfterSeconds(
+                                d.retry_after_ms);
+                            res->writeStatus("429 Too Many Requests")
+                                ->writeHeader("Retry-After",
+                                              std::to_string(retry))
+                                ->end("too many requests");
+                            return;
+                        }
+                    }
                     // 握手线程不做 RPC：只收下 token，open 之后再异步验。
                     // （token 明文在 URL 里会进日志，缺口 G6，v0.6 改短票。）
                     std::string token(req->getQuery("token"));

@@ -10,6 +10,7 @@
 #include "job/comet_srpc_client.h"
 #include "kafka_producer.h"
 #include "message_dao.h"
+#include "rate_limit.h"
 #include "redis_store.h"
 #include "series_push.h"
 #include "zvcast.pb.h"
@@ -58,12 +59,17 @@ class LogicHandler {
                                 const UpstreamMessageRequest* req,
                                 UpstreamMessageReply* resp);
     bool IsAdminUid(int64_t uid) const;
+    // 每用户 / 每会话发言令牌桶；必须在 IncrSessionSeq 之前调用。
+    bool AllowSend(int64_t uid, const std::string& session_id);
 
     RedisStore* redis_;
     KafkaProducer* producer_;  // topic push_to_comet
     MessageDao* messages_;     // 撤回校验回源 / 仅自己删除
     GroupDao* groups_;         // 群成员校验 / 群扇出 targets
     GroupCache* group_cache_;  // 进程内群成员缓存（TTL ≤ 1s，写路径失效）
+    RateSpec send_user_spec_;
+    RateSpec send_room_spec_;
+    ShardedRateLimiter send_limiter_{64};
     int recall_window_sec_{120};
     int group_cache_ttl_ms_{1000};
     std::set<int64_t> admin_user_ids_;

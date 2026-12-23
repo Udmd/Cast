@@ -3,6 +3,10 @@
 #include "logging.h"
 #include "wf_runtime.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
 #include "workflow/HttpMessage.h"
 #include "workflow/HttpUtil.h"
 #include "workflow/WFHttpServer.h"
@@ -49,9 +53,29 @@ void FillRequest(WFHttpTask* task, RequestContext* ctx) {
     if (http_req->get_parsed_body(&body, &len) && body && len > 0) {
         ctx->body.assign(static_cast<const char*>(body), len);
     }
+    // 记录直接对端 IP；X-Forwarded-For 由业务层按 trusted_proxies 决定是否采信。
+    {
+        sockaddr_storage ss{};
+        socklen_t slen = sizeof(ss);
+        if (task->get_peer_addr(reinterpret_cast<sockaddr*>(&ss), &slen) == 0) {
+            char buf[INET6_ADDRSTRLEN]{};
+            if (ss.ss_family == AF_INET) {
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
+                if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
+                    ctx->peer_ip = buf;
+                }
+            } else if (ss.ss_family == AF_INET6) {
+                const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+                if (inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf))) {
+                    ctx->peer_ip = buf;
+                }
+            }
+        }
+    }
     // process 返回后 HttpMessage 缓冲可能失效；只拷业务用到的头，避免扫全部。
     protocol::HttpHeaderCursor cursor(http_req);
-    const char* kNeed[] = {"Authorization", "Range", "Origin", "Content-Type"};
+    const char* kNeed[] = {"Authorization", "Range", "Origin", "Content-Type",
+                           "X-Forwarded-For"};
     for (const char* name : kNeed) {
         protocol::HttpMessageHeader h;
         h.name = name;

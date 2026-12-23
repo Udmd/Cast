@@ -155,6 +155,28 @@ class RedisStore {
     co::Task<bool> InvalidateUserGroupCache(SeriesWork* cur,
                                             std::vector<int64_t> user_ids);
 
+    // 登录防爆破：账号/IP 连续失败计数与锁定（MGET 锁 + Lua 原子累加）。
+    // 返回距解锁的毫秒数（0=未锁）；Redis 出错返回 nullopt（调用方按 fail-open）。
+    co::Task<std::optional<int64_t>> GetLoginLockRemaining(
+        SeriesWork* cur, const std::string& account, const std::string& ip,
+        int64_t now_ms);
+    co::Task<bool> RecordLoginFailure(SeriesWork* cur,
+                                      const std::string& account,
+                                      const std::string& ip, int fail_max,
+                                      int lock_seconds, int64_t now_ms);
+    co::Task<bool> ResetLoginFailures(SeriesWork* cur,
+                                      const std::string& account,
+                                      const std::string& ip);
+
+    // 可选多实例全局令牌桶（Redis Lua）。成功返回 allowed/retry；Redis 出错返回 nullopt。
+    struct RateLimitDecision {
+        bool allowed{true};
+        int64_t retry_after_ms{0};
+    };
+    co::Task<std::optional<RateLimitDecision>> ConsumeRateLimit(
+        SeriesWork* cur, std::string key, double burst, double rate_per_sec,
+        int64_t idle_ttl_ms);
+
     // 管理员标记（登录/注册时按 admin_accounts 写入；Logic 召回时检查）。
     co::Task<bool> SetAdminFlag(SeriesWork* cur, int64_t user_id);
     co::Task<bool> GetAdminFlag(SeriesWork* cur, int64_t user_id);

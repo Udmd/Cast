@@ -7,12 +7,13 @@ CREATE DATABASE IF NOT EXISTS `zvcast`
 
 USE `zvcast`;
 
--- 用户表：账户与密码。password_hash 是前端 MD5，教学简化（v0.6 换加盐慢哈希）。
+-- 用户表：账户与密码。password_hash 存 PBKDF2-HMAC-SHA256 加盐慢哈希
+-- 格式：pbkdf2_sha256$iterations$salt_hex$hash_hex；旧库 32 位 MD5 由迁移脚本/登录懒升级。
 CREATE TABLE IF NOT EXISTS `user` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
   `account` VARCHAR(64) NOT NULL UNIQUE,
   `name` VARCHAR(64) NOT NULL DEFAULT '',
-  `password_hash` VARCHAR(128) NOT NULL,
+  `password_hash` VARCHAR(255) NOT NULL,
   `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_account` (`account`)
@@ -109,9 +110,10 @@ CREATE TABLE IF NOT EXISTS `user_session_state` (
   KEY `idx_session` (`session_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- 演示账号（密码均为 123456，MD5 为 e10adc3949ba59abbe56e057f20f883e）
+-- 演示账号（密码均为 123456，存 PBKDF2-HMAC-SHA256 哈希）与默认管理员 admin（密码 123456）
 INSERT IGNORE INTO `user` (`id`, `account`, `name`, `password_hash`) VALUES
-(1, 'alice', 'Alice', 'e10adc3949ba59abbe56e057f20f883e'),
-(2, 'bob', 'Bob', 'e10adc3949ba59abbe56e057f20f883e'),
-(3, 'carol', 'Carol', 'e10adc3949ba59abbe56e057f20f883e'),
-(4, 'dave', 'Dave', 'e10adc3949ba59abbe56e057f20f883e');
+(1, 'alice', 'Alice', 'pbkdf2_sha256$100000$37789f9cbdbb025912981c75253cd266$981da2b7c029b17fd3c5d12e5b257ef8a870392bcf0f435f9dc3d584120782cb'),
+(2, 'bob', 'Bob', 'pbkdf2_sha256$100000$980dc6999f12dd66774746e62385a554$5827adc77e4b184c3e5a8d60d0812a8c7c2444bb465c6e0493c300b976371472'),
+(3, 'carol', 'Carol', 'pbkdf2_sha256$100000$7fa2c48694c4d918780c2839746cb1eb$e4821ee0767d979fe235a40b408b20195a93c871dc2d3c0f1ab682a8afe97d24'),
+(4, 'dave', 'Dave', 'pbkdf2_sha256$100000$73955818c4be2a54d510903b2b774ae3$50e7632835a9c0529c5bc9e5626303d327903633d5344a98e11fc817f0e15dcc'),
+(5, 'admin', 'Admin', 'pbkdf2_sha256$100000$5fcf73870b15e358c1cf889360166eb2$7ccfeb0be2a2266caf21d5eecab044f414445fd0e9157403a2976391588a7d00');

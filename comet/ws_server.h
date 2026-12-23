@@ -9,6 +9,7 @@
 #include "config.h"
 #include "conn_registry.h"
 #include "conn_table.h"
+#include "rate_limit.h"
 
 namespace zvcast {
 
@@ -76,6 +77,7 @@ class WsServer {
     std::string boot_id_;                  // 进程启动时间，拼进 conn_id 防重启撞号
     ConnTable conn_table_;                 // token → weak ctx + loop_index
     std::vector<std::unique_ptr<LoopSlot>> loops_;  // 一条 loop 一条 pthread
+    RateSpec handshake_spec_;              // 每 loop 分摊后的握手限速
 };
 
 }  // namespace zvcast

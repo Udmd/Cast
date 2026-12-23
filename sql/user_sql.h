@@ -28,6 +28,12 @@ inline std::string SelectByAccount(const std::string& account) {
                        kSelectCols, SqlQuote(account));
 }
 
+inline std::string UpdatePasswordHash(int64_t user_id,
+                                      const std::string& password_hash) {
+    return fmt::format("UPDATE user SET password_hash = {} WHERE id = {}",
+                       SqlQuote(password_hash), user_id);
+}
+
 inline std::string SelectById(int64_t user_id) {
     return fmt::format("SELECT {} FROM user WHERE id = {} LIMIT 1",
                        kSelectCols, user_id);

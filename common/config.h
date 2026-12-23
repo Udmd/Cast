@@ -66,10 +66,26 @@ struct Config {
     // Redis 热窗口每个会话保留的消息条数（读路径 hot ∪ MySQL 合并）。
     int hot_window_max_messages{500};
 
+    // ---- 限流与防刷 ----
+    bool rate_limit_enabled{true};
+    bool rate_limit_redis_global{false};  // true=HTTP 桶走 Redis Lua（多实例全局）
+    // HTTP 规则，例：POST /api/login:ip:5/s:10; POST /api/sync:user:20/s:40
+    std::string rate_limit_rules{"POST /api/login:ip:20/s:20"};
+    int login_fail_max{5};        // 同账号/同 IP 连续失败 N 次锁定
+    int login_lock_seconds{300};  // 锁定时长（秒）
+    std::string trusted_proxies;  // 逗号分隔 IP/CIDR；仅这些 peer 的 XFF 可信
+    std::string ws_handshake_per_ip_rate{"20/s"};
+    std::string send_rate_per_user{"50/s"};  // 每用户发言速率
+    std::string send_rate_per_room{"100/s"}; // 每会话/房间发言速率
+
+    // ---- 密码存储 ----
+    // 服务端 PBKDF2-HMAC-SHA256 迭代次数（登录/注册在 WFGoTask 计算队列执行）。
+    int password_pbkdf2_iterations{100000};
+
     // ---- workflow 全局线程 ----
     int poller_threads{4};    // 网络轮询
     int handler_threads{64};  // 业务回调
-    int compute_threads{0};   // 0 = 不启 WFGoTask 线程池
+    int compute_threads{0};   // WFGoTask 线程数；0 = 使用默认 4 个
 
     // ---- 日志 / CORS ----
     // TRACE=0 DEBUG=1 INFO=2 WARN=3 ERROR=4 FATAL(=critical)=5；可写数字或名称。

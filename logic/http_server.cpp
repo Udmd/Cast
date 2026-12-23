@@ -9,10 +9,13 @@
 #include <vector>
 
 #include "http_server_internal.h"
+#include "ip_utils.h"
 #include "json_util.h"
 #include "logging.h"
+#include "rate_limit.h"
 #include "message_dao.h"
 #include "model.h"
+#include "password_hash.h"
 #include "redis_store.h"
 
 namespace zvcast {
@@ -135,6 +138,19 @@ void finish_error(const RequestContextPtr& ctx, int code,
     finish_json(ctx, code, message, "{}", code > 0 ? code : 500);
 }
 
+void finish_rate_limited(const RequestContextPtr& ctx, int64_t retry_after_ms,
+                         const std::string& message) {
+    const int retry_after = RetryAfterSeconds(retry_after_ms);
+    JsonObj body;
+    body.I64("code", 1007).Str("message", message);
+    JsonVal data = JsonVal::Object();
+    JsonPutVal(&body.Raw(), "data", std::move(data));
+    auto headers = CorsHeaders();
+    headers.emplace_back("Retry-After", std::to_string(retry_after));
+    finish_http(ctx, 429, "application/json; charset=utf-8", body.Dump(),
+                std::move(headers));
+}
+
 }  // namespace detail
 
 using detail::finish_error;
@@ -144,7 +160,32 @@ HttpApiServer::HttpApiServer(uint16_t port, Deps deps, const Config& config)
     : deps_(deps),
       sync_max_messages_(config.sync_max_messages > 0 ? config.sync_max_messages : 100),
       group_max_members_(config.group_max_members > 0 ? config.group_max_members : 500),
+      password_iterations_(config.password_pbkdf2_iterations > 0
+                               ? config.password_pbkdf2_iterations
+                               : kDefaultPbkdf2Iterations),
+      rate_limit_enabled_(config.rate_limit_enabled),
+      rate_limit_redis_global_(config.rate_limit_redis_global),
+      http_rate_limiter_(64),
+      trusted_proxies_(config.trusted_proxies),
+      login_fail_max_(config.rate_limit_enabled ? config.login_fail_max : 0),
+      login_lock_seconds_(config.login_lock_seconds),
       server_(port, "logic_http_server") {
+    if (rate_limit_enabled_) {
+        rate_rules_ = ParseRateLimitRules(config.rate_limit_rules);
+        if (rate_rules_.empty() && !config.rate_limit_rules.empty()) {
+            LOG_WARN("rate_limit_rules produced no valid rules: '{}'",
+                     config.rate_limit_rules);
+        }
+    }
+    // 启动时生成一次占位哈希：账号不存在时走同样的 PBKDF2 校验路径，
+    // 使“账号不存在”和“密码错误”的响应耗时分布一致。
+    std::string dummy_err;
+    dummy_password_hash_ =
+        HashPassword("zvcast-dummy-password-for-timing", password_iterations_,
+                     &dummy_err);
+    if (dummy_password_hash_.empty()) {
+        LOG_WARN("generate dummy password hash failed: {}", dummy_err);
+    }
     {
         std::stringstream ss(config.admin_user_ids);
         std::string item;
@@ -187,6 +228,10 @@ void HttpApiServer::onRequest(const RequestContextPtr& ctx) {
                     R"({"status":"ok"})", detail::CorsHeaders());
         return;
     }
+    ctx->client_ip = ResolveClientIp(ctx->peer_ip,
+                                     ctx->header("X-Forwarded-For"),
+                                     trusted_proxies_);
+    if (ctx->client_ip.empty()) ctx->client_ip = "unknown";
 
     static const std::unordered_map<std::string, Handler> kRoutes = {
         {"/api/register", &HttpApiServer::handleRegister},
@@ -227,7 +272,126 @@ void HttpApiServer::onRequest(const RequestContextPtr& ctx) {
         finish_error(ctx, 405, "only POST allowed");
         return;
     }
+    if (rate_limit_enabled_ && !rate_rules_.empty()) {
+        const char* method = "POST";
+        switch (ctx->method) {
+            case HttpMethod::kGet: method = "GET"; break;
+            case HttpMethod::kPost: method = "POST"; break;
+            case HttpMethod::kPut: method = "PUT"; break;
+            case HttpMethod::kDelete: method = "DELETE"; break;
+            case HttpMethod::kHead: method = "HEAD"; break;
+            default: break;
+        }
+        std::vector<size_t> matched;
+        bool has_user_rule = false;
+        for (size_t i = 0; i < rate_rules_.size(); ++i) {
+            const auto& rule = rate_rules_[i];
+            if (rule.method != "*" && rule.method != method) continue;
+            if (rule.path != ctx->path) continue;
+            matched.push_back(i);
+            if (rule.scope == HttpRateScope::kUser) has_user_rule = true;
+        }
+        if (!matched.empty()) {
+            if (!has_user_rule && !rate_limit_redis_global_) {
+                if (!CheckRateRules(ctx, matched, 0)) return;
+            } else {
+                co::Spawn(DispatchWithUserRateLimit(ctx, it->second,
+                                                    std::move(matched)));
+                return;
+            }
+        }
+    }
     co::Spawn((this->*(it->second))(ctx));
+}
+
+std::string HttpApiServer::RateRuleKey(const RequestContextPtr& ctx,
+                                       size_t idx, int64_t user_id) const {
+    if (idx >= rate_rules_.size()) return {};
+    const HttpRateRule& rule = rate_rules_[idx];
+    std::string key;
+    key.reserve(48);
+    key += 'h';
+    key += std::to_string(idx);
+    key += ':';
+    if (rule.scope == HttpRateScope::kIp) {
+        key += "ip:";
+        key += ctx->client_ip;
+    } else if (rule.scope == HttpRateScope::kUser) {
+        if (user_id > 0) {
+            key += "u:";
+            key += std::to_string(user_id);
+        } else {
+            key += "anon:";
+            key += ctx->client_ip;
+        }
+    } else {
+        key += "if";
+    }
+    return key;
+}
+
+bool HttpApiServer::CheckRateRules(const RequestContextPtr& ctx,
+                                   const std::vector<size_t>& indices,
+                                   int64_t user_id) {
+    if (!rate_limit_enabled_) return true;
+    const int64_t now_ms = SteadyNowMs();
+    for (size_t idx : indices) {
+        if (idx >= rate_rules_.size()) continue;
+        const HttpRateRule& rule = rate_rules_[idx];
+        const std::string key = RateRuleKey(ctx, idx, user_id);
+        const RateDecision d = http_rate_limiter_.Allow(key, rule.spec, now_ms);
+        if (!d.allowed) {
+            detail::finish_rate_limited(ctx, d.retry_after_ms,
+                                        "rate limit exceeded");
+            return false;
+        }
+    }
+    return true;
+}
+
+co::Task<void> HttpApiServer::DispatchWithUserRateLimit(
+    RequestContextPtr ctx, Handler handler, std::vector<size_t> indices) {
+    int64_t user_id = 0;
+    bool need_user = false;
+    for (size_t idx : indices) {
+        if (idx < rate_rules_.size() &&
+            rate_rules_[idx].scope == HttpRateScope::kUser) {
+            need_user = true;
+            break;
+        }
+    }
+    const std::string auth = ctx->header("Authorization");
+    if (need_user && auth.size() > 7 &&
+        auth.compare(0, 7, "Bearer ") == 0) {
+        const std::string token = auth.substr(7);
+        if (!token.empty() && deps_.redis) {
+            user_id = co_await deps_.redis->GetUserIdByToken(
+                request_series(ctx), token);
+        }
+    }
+    if (rate_limit_redis_global_) {
+        // 可选多实例全局桶：Redis Lua 原子补充/扣减。
+        for (size_t idx : indices) {
+            if (idx >= rate_rules_.size()) continue;
+            const HttpRateRule& rule = rate_rules_[idx];
+            const std::string key = RateRuleKey(ctx, idx, user_id);
+            auto d = co_await deps_.redis->ConsumeRateLimit(
+                request_series(ctx), "rl:http:" + key, rule.spec.burst,
+                rule.spec.rate_per_sec, 600000);
+            if (!d) {
+                LOG_WARN("global rate limiter Redis error key={}", key);
+                continue;  // fail-open：限流后端异常不阻塞业务
+            }
+            if (!d->allowed) {
+                detail::finish_rate_limited(ctx, d->retry_after_ms,
+                                            "rate limit exceeded");
+                co_return;
+            }
+        }
+    } else if (!CheckRateRules(ctx, indices, user_id)) {
+        co_return;
+    }
+    co_await (this->*handler)(ctx);
 }
 
 co::Task<int64_t> HttpApiServer::Authenticate(RequestContextPtr ctx) {

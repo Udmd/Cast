@@ -66,10 +66,20 @@ def run(args: argparse.Namespace) -> int:
     check.ok("register (new or 409)", bool(reg and reg.get("code") in (0, 409)), reg)
     _, dup = http.post("/api/register", {"account": "alice", "password": MD5_123456})
     check.ok("register duplicate -> 409", bool(dup and dup.get("code") == 409), dup)
-    st, _ = http.post("/api/login", {"account": "alice", "password": "bad"})
-    check.ok("login wrong password -> 401", st == 401, st)
-    st, _ = http.post("/api/login", {"account": "nobody_e2e_x", "password": MD5_123456})
-    check.ok("login unknown -> 404", st == 404, st)
+    st_bad, bad_body = http.post(
+        "/api/login", {"account": "alice", "password": "bad"}
+    )
+    st_unknown, unknown_body = http.post(
+        "/api/login", {"account": "nobody_e2e_x", "password": MD5_123456}
+    )
+    check.ok(
+        "login wrong password / unknown account -> same 401 + message",
+        st_bad == 401
+        and st_unknown == 401
+        and (bad_body or {}).get("code") == (unknown_body or {}).get("code")
+        and (bad_body or {}).get("message") == (unknown_body or {}).get("message"),
+        (st_bad, bad_body, st_unknown, unknown_body),
+    )
     st, _ = http.post("/api/session/list_single", {})
     check.ok("no token -> 401", st == 401, st)
     st, _ = http.post("/api/session/list_single", {}, headers=bearer("deadbeef"))

@@ -2,6 +2,7 @@
 
 // 内部共享辅助（仅供 HttpApiServer 各翻译单元使用）。
 
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -34,6 +35,10 @@ void finish_json(const RequestContextPtr& ctx, int code,
                  int http_code = 200);
 void finish_error(const RequestContextPtr& ctx, int code,
                   const std::string& message);
+
+// 限流统一响应：HTTP 429 + 信封 code=1007 + Retry-After 头（秒）。
+void finish_rate_limited(const RequestContextPtr& ctx, int64_t retry_after_ms,
+                         const std::string& message);
 
 // 加载某用户的「仅自己删除」集合（Redis 缓存未加载时从 MySQL 回填一次）。
 co::Task<bool> LoadHiddenMap(RedisStore* redis, MessageDao* messages,

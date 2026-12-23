@@ -13,12 +13,16 @@ add_library(zvcast_core
   config.cpp
   logging.cpp
   wf_runtime.cpp
+  password_hash.cpp
+  rate_limit.cpp
+  ip_utils.cpp
 )
 zvcast_common_includes(zvcast_core)
 target_link_libraries(zvcast_core
   PUBLIC
     spdlog::spdlog_header_only
     Workflow::workflow
+    OpenSSL::Crypto
   PRIVATE
     Threads::Threads
 )
