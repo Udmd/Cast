@@ -164,6 +164,13 @@ function MessageRow({
       </div>
     );
   }
+  if (item.msgType === 'system') {
+    return (
+      <div className="msg-row system" data-testid="message" data-system="true">
+        <span className="msg-system">{item.text}</span>
+      </div>
+    );
+  }
   const detail = [formatMessageTime(item.time), item.seq ? `#${item.seq}` : null]
     .filter(Boolean)
     .join(' · ');

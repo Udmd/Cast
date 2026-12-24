@@ -87,6 +87,20 @@ export interface RecallFrame {
   time: number;
 }
 
+/** 群系统消息（成员退出等）：居中的时间线提示，不计未读 */
+export interface GroupSystemFrame {
+  type: 'group_system';
+  sessionId: string;
+  groupId?: number;
+  event?: string;
+  userId?: number;
+  userName?: string;
+  msgId?: string;
+  seq?: number;
+  time: number;
+  text: string;
+}
+
 /** 单聊已读回执：对端已读到 read_seq */
 export interface ReadReceiptFrame {
   type: 'read_receipt';
@@ -121,6 +135,7 @@ export type DownFrame =
   | ErrorFrame
   | PushFrame
   | RecallFrame
+  | GroupSystemFrame
   | ReadReceiptFrame
   | TypingFrame
   | ReadSyncFrame
@@ -180,6 +195,8 @@ export function parseFrame(raw: string): DownFrame {
     }
     case 'recall':
       return parseRecall(data, raw);
+    case 'group_system':
+      return parseGroupSystem(data, raw);
     case 'read_receipt': {
       const sessionId = str(data.session_id);
       if (!sessionId) return { type: 'unknown', raw };
@@ -240,6 +257,36 @@ function parsePush(data: Record<string, unknown>, raw: string): DownFrame {
     time: num(data.create_time) ?? num(data.timestamp_ms) ?? Date.now(),
     text: extractText(data.content),
     ...(data.from_self === true ? { fromSelf: true } : {}),
+  };
+}
+
+function parseGroupSystem(
+  data: Record<string, unknown>,
+  raw: string,
+): GroupSystemFrame | { type: 'unknown'; raw: string } {
+  const msgId = str(data.msg_id);
+  const fromMsgId = splitMsgId(msgId);
+  const sessionId = str(data.session_id) ?? fromMsgId?.sessionId;
+  if (!sessionId) return { type: 'unknown', raw };
+  let groupId = num(data.group_id);
+  if (groupId === undefined && sessionId.startsWith('group:')) {
+    const parsed = Number(sessionId.slice('group:'.length));
+    if (Number.isFinite(parsed) && parsed > 0) groupId = parsed;
+  }
+  const userName = str(data.user_name);
+  const text =
+    str(data.text) ?? (userName ? `${userName} 退出了群聊` : '群聊成员已退出');
+  return {
+    type: 'group_system',
+    sessionId,
+    groupId,
+    event: str(data.event),
+    userId: num(data.user_id),
+    userName,
+    msgId,
+    seq: num(data.msg_seq) ?? fromMsgId?.seq,
+    time: num(data.create_time) ?? num(data.timestamp_ms) ?? Date.now(),
+    text,
   };
 }
 

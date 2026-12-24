@@ -5,6 +5,7 @@ import {
   mergeTimeline,
   upsertItem,
   messageFromHistory,
+  messageFromGroupSystem,
   singleSessionId,
   splitMsgId,
   type ChatMessage,
@@ -130,4 +131,52 @@ describe('mergeTimeline', () => {
     expect(upsertItem([a], b)).toHaveLength(1);
     expect(mergeTimeline([a], [b])).toHaveLength(1);
   });
-});
+
+
+  it('maps group system messages from history and realtime frames', () => {
+    const fromHistory = messageFromHistory(
+      {
+        msg_id: 'group:9-8',
+        client_msg_id: '',
+        msg_seq: 8,
+        sender_id: 0,
+        timestamp_ms: 2000,
+        msg_type: 'system',
+        content: {
+          type: 'group_system',
+          event: 'member_leave',
+          user_id: 2,
+          user_name: 'Bob',
+          text: 'Bob 退出了群聊',
+        },
+      },
+      'group:9',
+    );
+    expect(fromHistory).toMatchObject({
+      sessionId: 'group:9',
+      seq: 8,
+      msgType: 'system',
+      text: 'Bob 退出了群聊',
+      time: 2000,
+    });
+    const fromFrame = messageFromGroupSystem({
+      type: 'group_system',
+      sessionId: 'group:9',
+      groupId: 9,
+      event: 'member_leave',
+      userId: 2,
+      userName: 'Bob',
+      msgId: 'group:9-8',
+      seq: 8,
+      time: 2000,
+      text: 'Bob 退出了群聊',
+    });
+    expect(fromFrame).toMatchObject({
+      key: 'm:group:9-8',
+      sessionId: 'group:9',
+      seq: 8,
+      msgType: 'system',
+      text: 'Bob 退出了群聊',
+    });
+  });});
+

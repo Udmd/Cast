@@ -13,7 +13,11 @@ import { groupChatPath, userChatPath } from '../features/chat/paths';
 import { useSession } from '../stores/auth-store';
 import { useChatStore } from '../stores/chat-store';
 import { messageFromPush, type DownFrame } from './frames';
-import { messageFromHistory, messageFromRecall } from './messages';
+import {
+  messageFromGroupSystem,
+  messageFromHistory,
+  messageFromRecall,
+} from './messages';
 import { CometSocket } from './socket';
 
 const RealtimeContext = createContext<CometSocket | null>(null);
@@ -45,10 +49,14 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
   const [socket, setSocket] = useState<CometSocket | null>(null);
 
   const handleFrame = (frame: DownFrame) => {
-    const { activeSessionId, upsert } = useChatStore.getState();
+    const { activeSessionId, upsert, leftGroups } = useChatStore.getState();
     switch (frame.type) {
       case 'single_chat':
       case 'group_chat': {
+        if (frame.sessionId.startsWith('group:')) {
+          const gid = Number(frame.sessionId.slice('group:'.length));
+          if (gid > 0 && leftGroups[gid]) break;
+        }
         upsert(messageFromPush(frame));
         const known = queryClient
           .getQueryData<SingleSession[]>(queryKeys.singleSessions)
@@ -90,6 +98,10 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
         break;
       }
       case 'recall': {
+        if (frame.sessionId.startsWith('group:')) {
+          const gid = Number(frame.sessionId.slice('group:'.length));
+          if (gid > 0 && leftGroups[gid]) break;
+        }
         upsert(messageFromRecall(frame));
         const known = queryClient
           .getQueryData<SingleSession[]>(queryKeys.singleSessions)
@@ -97,6 +109,38 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
         if (!known) void queryClient.invalidateQueries({ queryKey: queryKeys.singleSessions });
         if (!frame.fromSelf && frame.sessionId !== activeSessionId && frame.fromUserId !== session.userId) {
           void queryClient.invalidateQueries({ queryKey: queryKeys.unread(frame.sessionId) });
+        }
+        break;
+      }
+      case 'group_system': {
+        if (frame.sessionId.startsWith('group:')) {
+          const gid =
+            frame.groupId ?? Number(frame.sessionId.slice('group:'.length));
+          const selfJoined =
+            frame.event === 'member_join' && frame.userId === session.userId;
+          if (gid > 0 && leftGroups[gid] && !selfJoined) break;
+          if (gid > 0 && selfJoined) {
+            // 之前退过群、现在被重新邀请：恢复正常群聊状态
+            useChatStore.getState().clearArchivedGroup(gid);
+          }
+          upsert(messageFromGroupSystem(frame));
+          if (gid > 0) {
+            // 成员加入/退出通告同时刷新群资料、成员列表与会话列表
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.groupMembers(gid),
+            });
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.groupInfo(gid),
+            });
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.singleSessions,
+            });
+          }
+          if (frame.sessionId !== activeSessionId) {
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.unread(frame.sessionId),
+            });
+          }
         }
         break;
       }
@@ -135,15 +179,25 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
       const { cursors, upsert, advanceCursor } = useChatStore.getState();
       const updates = await syncSessions(cursors);
       let hasAny = false;
+      const refreshGroups = new Set<number>();
       for (const update of updates) {
         const sessionId = update.session_id;
         if (!sessionId) continue;
         for (const raw of update.messages ?? []) {
-          upsert(messageFromHistory(raw, sessionId));
+          const converted = messageFromHistory(raw, sessionId);
+          upsert(converted);
+          if (sessionId.startsWith('group:') && converted.msgType === 'system') {
+            const gid = Number(sessionId.slice('group:'.length));
+            if (gid > 0) refreshGroups.add(gid);
+          }
         }
         advanceCursor(sessionId, Number(update.latest_seq) || 0);
         queryClient.setQueryData(queryKeys.unread(sessionId), Number(update.unread) || 0);
         hasAny = true;
+      }
+      for (const gid of refreshGroups) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.groupMembers(gid) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.groupInfo(gid) });
       }
       if (hasAny) {
         void queryClient.invalidateQueries({ queryKey: queryKeys.singleSessions });

@@ -1,8 +1,7 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { App, Button, Drawer, Input, Popconfirm, Tag } from 'antd';
 import { UserPlus, X } from 'lucide-react';
-import { useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useEffect, useMemo, useState } from 'react';
 import { readableError } from '../../api/errors';
 import {
   disbandGroup,
@@ -16,7 +15,6 @@ import { queryKeys } from '../../app/query-client';
 import { Avatar } from '../../components/Avatar';
 import { ErrorState, LoadingState } from '../../components/LoadState';
 import { parseMemberIds } from './group-utils';
-import { CHAT_HOME } from './paths';
 
 const MEMBER_PAGE_SIZE = 200;
 
@@ -25,11 +23,12 @@ interface GroupMembersDrawerProps {
   onClose: () => void;
   groupId: number;
   selfId: number;
+  /** 退出/解散成功：调用方保留本地记录并切换为只读，不清本页消息缓存 */
+  onExited: (groupId: number, groupName: string) => void;
 }
 
 /** 群资料抽屉：成员分页列表、邀请 / 移除、退群 / 解散 */
-export function GroupMembersDrawer({ open, onClose, groupId, selfId }: GroupMembersDrawerProps) {
-  const navigate = useNavigate();
+export function GroupMembersDrawer({ open, onClose, groupId, selfId, onExited }: GroupMembersDrawerProps) {
   const queryClient = useQueryClient();
   const { message } = App.useApp();
   const [inviteText, setInviteText] = useState('');
@@ -53,6 +52,13 @@ export function GroupMembersDrawer({ open, onClose, groupId, selfId }: GroupMemb
     [membersQuery.data],
   );
 
+  // 每次打开群成员抽屉都主动拉取最新群资料与成员列表（群主踢人无广播，靠这里刷新）。
+  useEffect(() => {
+    if (!open) return;
+    void queryClient.invalidateQueries({ queryKey: queryKeys.groupMembers(groupId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.groupInfo(groupId) });
+  }, [open, groupId, queryClient]);
+
   const ownerId = info.data?.ownerId ?? 0;
   const isOwner = ownerId > 0 && ownerId === selfId;
   const ownerName = members.find((item) => item.userId === ownerId)?.name ?? `用户 ${ownerId}`;
@@ -63,12 +69,14 @@ export function GroupMembersDrawer({ open, onClose, groupId, selfId }: GroupMemb
     void queryClient.invalidateQueries({ queryKey: queryKeys.singleSessions });
   }
 
-  function afterExit() {
-    queryClient.removeQueries({ queryKey: queryKeys.group(groupId) });
-    queryClient.removeQueries({ queryKey: queryKeys.history(`group:${groupId}`) });
+  function afterExit(groupName: string) {
+    // 退出/解散群聊不清除本地聊天记录（history / live 都保留），仅切换为只读；
+    // 服务端会拒绝后续历史/发送接口，且群成员扇出不再推给已退出用户。
+    const name = groupName || info.data?.name || `群聊 ${groupId}`;
     void queryClient.invalidateQueries({ queryKey: queryKeys.singleSessions });
+    queryClient.setQueryData(queryKeys.unread(`group:${groupId}`), 0);
+    onExited(groupId, name);
     onClose();
-    navigate(CHAT_HOME);
   }
 
   async function handleInvite() {
@@ -111,8 +119,8 @@ export function GroupMembersDrawer({ open, onClose, groupId, selfId }: GroupMemb
     setLeaving(true);
     try {
       await leaveGroup(groupId);
-      message.success('已退出群聊');
-      afterExit();
+      message.success('已退出群聊，本地聊天记录已保留');
+      afterExit(info.data?.name || `群聊 ${groupId}`);
     } catch (error) {
       message.error(readableError(error, '退出群聊失败'));
     } finally {
@@ -124,8 +132,8 @@ export function GroupMembersDrawer({ open, onClose, groupId, selfId }: GroupMemb
     setDisbanding(true);
     try {
       await disbandGroup(groupId);
-      message.success('群聊已解散');
-      afterExit();
+      message.success('群聊已解散，本地聊天记录已保留');
+      afterExit(info.data?.name || `群聊 ${groupId}`);
     } catch (error) {
       message.error(readableError(error, '解散群聊失败'));
     } finally {
@@ -148,7 +156,7 @@ export function GroupMembersDrawer({ open, onClose, groupId, selfId }: GroupMemb
       ) : (
         <div className="group-panel">
           <section className="group-summary">
-            <Avatar name={info.data?.name} id={groupId} size={48} />
+            <Avatar name={info.data?.name} id={groupId} size={48} variant="group" />
             <div className="group-summary-main">
               <h3>{info.data?.name || `群聊 ${groupId}`}</h3>
               <p>
@@ -243,9 +251,9 @@ export function GroupMembersDrawer({ open, onClose, groupId, selfId }: GroupMemb
               description={
                 isOwner
                   ? memberCount > 1
-                    ? '退出后群主会自动转让给最早加入的成员。'
-                    : '你是最后一位成员，退出后群聊将被删除。'
-                  : '退出后将无法再查看和接收该群消息。'
+                    ? '退出后群主会自动转让给最早加入的成员，本地聊天记录会保留。'
+                    : '你是最后一位成员，退出后群聊将被删除，本地聊天记录会保留。'
+                  : '退出后将无法发送和接收该群消息，本地聊天记录会保留。'
               }
               okText="退出"
               cancelText="取消"
@@ -258,7 +266,7 @@ export function GroupMembersDrawer({ open, onClose, groupId, selfId }: GroupMemb
             {isOwner ? (
               <Popconfirm
                 title="解散群聊？"
-                description="解散后所有成员将无法访问该群，操作不可恢复。"
+                description="解散后所有成员将无法发送和接收该群消息，本地聊天记录会保留。"
                 okText="解散"
                 cancelText="取消"
                 onConfirm={() => void handleDisband()}

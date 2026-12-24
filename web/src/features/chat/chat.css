@@ -510,3 +510,44 @@
   padding-top: 16px;
   border-top: 1px solid var(--border);
 }
+
+.conv-archived {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--elevated);
+  color: var(--text-3);
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 500;
+  vertical-align: middle;
+}
+
+/* ---------- 会话列表：删除本地会话 ---------- */
+.conv-row {
+  position: relative;
+}
+
+.conv-row .conv-item {
+  padding-right: 32px;
+}
+
+.conv-delete {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.conv-row:hover .conv-delete,
+.conv-row:focus-within .conv-delete {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .conv-delete {
+    opacity: 1;
+  }
+}

@@ -1,15 +1,20 @@
 // 群聊管理接口：建群 / 邀请 / 移除 / 退群 / 解散 / 群资料 / 成员游标分页。
 #include <algorithm>
+#include <chrono>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "hot_message.h"
 #include "http_server.h"
 #include "http_server_internal.h"
 #include "json_util.h"
+#include "kafka_producer.h"
 #include "logging.h"
 #include "model.h"
+#include "zvcast.pb.h"
 
 namespace zvcast {
 
@@ -18,6 +23,12 @@ using ::zvcast::net::request_series;
 using namespace detail;
 
 namespace {
+
+int64_t NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
 
 bool ReadGroupId(const JsonDoc& j, int64_t* gid) {
     if (!gid) return false;
@@ -83,6 +94,76 @@ bool ReadTargetUserId(const JsonDoc& j, int64_t* uid) {
 }
 
 }  // namespace
+
+co::Task<void> HttpApiServer::BroadcastGroupSystemMessage(
+    SeriesWork* series, int64_t gid, int64_t actor_user_id,
+    const std::string& actor_name, const std::string& event,
+    const std::vector<int64_t>& targets) {
+    if (!deps_.producer || gid <= 0 || targets.empty()) co_return;
+    const std::string session_id = MakeGroupSessionId(gid);
+    const int64_t msg_seq =
+        co_await deps_.redis->IncrSessionSeq(series, session_id);
+    if (msg_seq <= 0) {
+        LOG_WARN("group system notice incr seq failed session={}", session_id);
+        co_return;
+    }
+    const int64_t now_ms = NowMs();
+    const std::string msg_id = fmt::format("{}-{}", session_id, msg_seq);
+    const std::string text =
+        event == "member_join"
+            ? fmt::format("{} 加入了群聊", actor_name)
+            : fmt::format("{} 退出了群聊", actor_name);
+    JsonObj content;
+    content.Str("type", "group_system")
+        .Str("event", event)
+        .Str("session_id", session_id)
+        .Str("msg_id", msg_id)
+        .I64("msg_seq", msg_seq)
+        .I64("group_id", gid)
+        .I64("user_id", actor_user_id)
+        .Str("user_name", actor_name)
+        .Str("text", text)
+        .I64("create_time", now_ms)
+        .I64("timestamp_ms", now_ms);
+    ChatMessage cm;
+    cm.set_msg_id(msg_id);
+    cm.set_session_id(session_id);
+    cm.set_msg_seq(msg_seq);
+    cm.set_sender_id(0);
+    cm.set_timestamp_ms(now_ms);
+    cm.set_msg_type(MSG_TYPE_SYSTEM);
+    cm.set_content_json(content.Dump());
+
+    PushToCometRequest record;
+    record.set_kind(PUSH_KIND_MESSAGE);
+    *record.mutable_message() = cm;
+    record.set_scene(SCENE_GROUP);
+    record.set_to_user_id(0);
+    for (int64_t uid : targets) {
+        if (uid > 0) record.add_targets()->set_user_id(uid);
+    }
+    std::string payload;
+    if (!record.SerializeToString(&payload)) {
+        LOG_WARN("group system notice serialize failed session={}", session_id);
+        co_return;
+    }
+    const bool sent = co_await co::Await<bool>([&](auto done) {
+        deps_.producer->Produce(series, session_id, payload, std::move(done));
+    });
+    if (!sent) {
+        LOG_WARN("group system notice produce failed session={} seq={}",
+                 session_id, msg_seq);
+        co_return;
+    }
+    if (!co_await deps_.redis->AddHotMessage(
+            series, session_id, msg_seq, HotMessageToJson(cm), 0, 0, now_ms)) {
+        LOG_WARN("group system notice hot failed session={} seq={}", session_id,
+                 msg_seq);
+    }
+    // 系统消息不计未读：登记 special 序号，并标记所有目标成员有该特殊会话。
+    co_await deps_.redis->RecordRecallSeqs(series, session_id, targets,
+                                           msg_seq, msg_seq);
+}
 
 co::Task<void> HttpApiServer::handleGroupCreate(RequestContextPtr ctx) {
     const int64_t user_id = co_await Authenticate(ctx);
@@ -213,6 +294,27 @@ co::Task<void> HttpApiServer::handleGroupInvite(RequestContextPtr ctx) {
     const std::string session_id = MakeGroupSessionId(gid);
     const int64_t join_seq =
         co_await deps_.redis->GetSessionSeq(series, session_id);
+
+    // 先算出真正的新成员（INSERT IGNORE 会忽略已在群里的用户），只为新成员广播入群消息。
+    std::vector<int64_t> existing_ids;
+    {
+        auto [eok, ex, eerr] =
+            co_await co::Await<bool, std::vector<int64_t>, std::string>(
+                [&](auto done) {
+                    deps_.groups->ListMemberIds(series, gid, std::move(done));
+                });
+        if (eok) {
+            existing_ids = std::move(ex);
+        } else {
+            LOG_WARN("invite list existing members failed gid={} err={}", gid,
+                     eerr);
+        }
+    }
+    std::set<int64_t> existing_set(existing_ids.begin(), existing_ids.end());
+    std::vector<int64_t> new_ids;
+    for (int64_t uid : ids) {
+        if (!existing_set.count(uid)) new_ids.push_back(uid);
+    }
     {
         std::vector<std::pair<int64_t, int>> members;
         members.reserve(ids.size());
@@ -230,6 +332,49 @@ co::Task<void> HttpApiServer::handleGroupInvite(RequestContextPtr ctx) {
     }
     if (deps_.group_cache) deps_.group_cache->Invalidate(gid);
     co_await deps_.redis->InvalidateUserGroupCache(series, ids);
+
+    // 给新成员和被邀请进入的群广播 system 系统消息：推送给群内所有成员（含新成员本人）。
+    if (!new_ids.empty() && deps_.producer && deps_.groups) {
+        std::vector<int64_t> targets;
+        auto [lok, current, lerr] =
+            co_await co::Await<bool, std::vector<int64_t>, std::string>(
+                [&](auto done) {
+                    deps_.groups->ListMemberIds(series, gid, std::move(done));
+                });
+        if (lok) {
+            targets = std::move(current);
+        } else {
+            LOG_WARN("invite notice list members failed gid={} err={}", gid,
+                     lerr);
+            targets = existing_ids;
+            targets.insert(targets.end(), ids.begin(), ids.end());
+            std::sort(targets.begin(), targets.end());
+            targets.erase(std::unique(targets.begin(), targets.end()),
+                          targets.end());
+        }
+        std::unordered_map<int64_t, std::string> names;
+        if (deps_.users) {
+            auto [nok, loaded, nerr] =
+                co_await co::Await<bool, std::unordered_map<int64_t, std::string>,
+                                   std::string>([&](auto done) {
+                    deps_.users->GetUserNamesByIds(series, new_ids,
+                                                   std::move(done));
+                });
+            if (nok) names = std::move(loaded);
+            else LOG_WARN("invite notice load names failed gid={} err={}", gid,
+                          nerr);
+        }
+        for (int64_t new_uid : new_ids) {
+            std::string name = fmt::format("用户 {}", new_uid);
+            if (auto it = names.find(new_uid);
+                it != names.end() && !it->second.empty()) {
+                name = it->second;
+            }
+            co_await BroadcastGroupSystemMessage(series, gid, new_uid, name,
+                                                 "member_join", targets);
+        }
+    }
+
     JsonObj data;
     data.I64("group_id", gid).I64("gid", gid).I64("join_seq", join_seq);
     finish_json(ctx, 0, "ok", data.Dump());
@@ -339,6 +484,7 @@ co::Task<void> HttpApiServer::handleGroupLeave(RequestContextPtr ctx) {
         co_return;
     }
     const std::string session_id = MakeGroupSessionId(gid);
+    bool group_alive = true;
     if (member.role >= 1) {
         auto [fok, ffound, next_owner, ferr] =
             co_await co::Await<bool, bool, int64_t, std::string>([&](auto done) {
@@ -373,6 +519,7 @@ co::Task<void> HttpApiServer::handleGroupLeave(RequestContextPtr ctx) {
                 co_return;
             }
         } else {
+            group_alive = false;
             auto [dok, derr] = co_await co::Await<bool, std::string>([&](auto done) {
                 deps_.groups->DeleteAllMembers(series, gid, std::move(done));
             });
@@ -402,6 +549,33 @@ co::Task<void> HttpApiServer::handleGroupLeave(RequestContextPtr ctx) {
     }
     if (deps_.group_cache) deps_.group_cache->Invalidate(gid);
     co_await deps_.redis->InvalidateUserGroupCache(series, {user_id});
+
+    // 主动退群：向剩余群成员广播一条 system 系统消息（群主踢人 /api/group/remove_member
+    // 不产生通告）。消息正常占群会话序号并走 Kafka → Push/Persist，离线成员通过 sync 补拉；
+    // 该序号登记为 special（不计未读），避免退群通告增加未读角标。
+    if (group_alive && deps_.producer && deps_.groups) {
+        auto [mok, remaining, merr] =
+            co_await co::Await<bool, std::vector<int64_t>, std::string>(
+                [&](auto done) {
+                    deps_.groups->ListMemberIds(series, gid, std::move(done));
+                });
+        if (!mok) {
+            LOG_WARN("leave notice list members failed gid={} err={}", gid, merr);
+        } else if (!remaining.empty()) {
+            std::string display_name = fmt::format("用户 {}", user_id);
+            if (deps_.users) {
+                auto [uok, u, uerr] =
+                    co_await co::Await<bool, User, std::string>([&](auto done) {
+                        deps_.users->GetUserById(series, user_id,
+                                                 std::move(done));
+                    });
+                if (uok && !u.name.empty()) display_name = u.name;
+            }
+            co_await BroadcastGroupSystemMessage(series, gid, user_id,
+                                                 display_name, "member_leave",
+                                                 remaining);
+        }
+    }
     finish_json(ctx, 0, "ok");
 }
 

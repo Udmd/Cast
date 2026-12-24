@@ -1,5 +1,5 @@
 import type { RawHistoryMessage } from '../api/types';
-import type { RecallFrame } from './frames';
+import type { GroupSystemFrame, RecallFrame } from './frames';
 
 /* ---------- 会话 ID ---------- */
 
@@ -132,6 +132,15 @@ export function messageFromHistory(raw: RawHistoryMessage, sessionId: string): C
     msgType,
     ...(recalled ? { recalled: true } : {}),
   };
+  const parsedContent = parseMaybeJson(raw.content);
+  const contentType =
+    isRecord(parsedContent) && typeof parsedContent.type === 'string'
+      ? parsedContent.type
+      : '';
+  if (msgType === 'system' || contentType === 'group_system') {
+    base.msgType = 'system';
+    base.text = extractText(raw.content) || '系统消息';
+  }
   if (msgType === 'recall') {
     base.text = '消息已撤回';
     base.recallMsgSeq = recallTargetFromContent(raw.content);
@@ -158,6 +167,25 @@ export function messageFromRecall(frame: RecallFrame): ChatMessage {
     msgType: 'recall',
     recallMsgSeq: frame.recallMsgSeq,
     ...(frame.fromSelf ? { fromSelf: true } : {}),
+  };
+}
+
+/** 群系统消息实时帧 → 时间线条目（居中展示，不绑定发送人头像） */
+export function messageFromGroupSystem(frame: GroupSystemFrame): ChatMessage {
+  return {
+    key: messageKey(
+      frame.userId ?? 0,
+      undefined,
+      frame.msgId ?? `sys-${frame.seq ?? 'x'}`,
+    ),
+    sessionId: frame.sessionId,
+    msgId: frame.msgId,
+    seq: frame.seq,
+    senderId: frame.userId ?? 0,
+    text: frame.text,
+    time: frame.time,
+    status: 'sent',
+    msgType: 'system',
   };
 }
 

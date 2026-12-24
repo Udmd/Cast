@@ -33,4 +33,43 @@ describe('chat store', () => {
       error: '发送超时',
     });
   });
-});
+
+
+  it('clears local conversation cache and hides until newer message activity', () => {
+    const store = useChatStore.getState();
+    store.upsert({ ...pending, seq: 3, status: 'sent', msgId: 'single:1:2-3' });
+    store.hideSession('single:1:2', 3);
+    expect(useChatStore.getState().hiddenSessions['single:1:2']).toBe(3);
+    expect(localStorage.getItem('zvcast.hiddenSessions.v1')).toContain('single:1:2');
+
+    // 不大于删除水位的旧消息不会让会话重新出现
+    store.upsert({ ...pending, key: 'm:old', seq: 3, status: 'sent', msgId: 'single:1:2-3' });
+    expect(useChatStore.getState().hiddenSessions['single:1:2']).toBe(3);
+
+    // 新消息到来后解除隐藏
+    store.upsert({ ...pending, key: 'm:new', seq: 4, status: 'sent', msgId: 'single:1:2-4' });
+    expect(useChatStore.getState().hiddenSessions['single:1:2']).toBeUndefined();
+  });
+
+  it('clearLocalConversation removes live items, cursors and archived group state', () => {
+    const store = useChatStore.getState();
+    store.upsert({ ...pending, seq: 7, status: 'sent', msgId: 'single:1:2-7' });
+    store.archiveGroup(9, '测试群', 5);
+    const groupMessage: ChatMessage = {
+      key: 'm:g1',
+      sessionId: 'group:9',
+      msgId: 'group:9-6',
+      seq: 6,
+      senderId: 2,
+      text: 'hi',
+      time: 10,
+      status: 'sent',
+    };
+    store.upsert(groupMessage);
+    store.clearLocalConversation('single:1:2');
+    expect(useChatStore.getState().live['single:1:2']).toBeUndefined();
+    expect(useChatStore.getState().cursors['single:1:2']).toBeUndefined();
+    store.clearLocalConversation('group:9');
+    expect(useChatStore.getState().live['group:9']).toBeUndefined();
+    expect(useChatStore.getState().leftGroups[9]).toBeUndefined();
+  });});

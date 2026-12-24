@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace zvcast {
 
@@ -85,6 +86,13 @@ class HttpApiServer {
     // 登录 / 注册成功后发 token 并回包。
     co::Task<void> IssueToken(RequestContextPtr ctx, int64_t user_id,
                               std::string name, const std::string& account);
+
+    // 群系统消息广播（成员加入/退出）：占群会话序号、写热窗口、Kafka 扇出 targets，
+    // 并登记 special 序号不计未读。
+    co::Task<void> BroadcastGroupSystemMessage(
+        SeriesWork* series, int64_t gid, int64_t actor_user_id,
+        const std::string& actor_name, const std::string& event,
+        const std::vector<int64_t>& targets);
 
     // 限流中间件：规则匹配 / 令牌桶判定 / 用户维度异步认证后分发。
     bool CheckRateRules(const RequestContextPtr& ctx,

@@ -42,10 +42,12 @@ function oldestSeq(page: ChatMessage[]) {
  * 会话时间线 = 分页历史（打开会话时取最新一页，向上翻页）+ 本次收发的实时条目。
  * 基础版断线重连后不会自动补拉断线期间的消息，重新打开会话或刷新页面即可从历史接口看到。
  */
-export function useConversation(sessionId: string) {
+export function useConversation(sessionId: string, options?: { enabled?: boolean }) {
   const live = useLiveItems(sessionId);
+  const enabled = options?.enabled ?? true;
   const history = useInfiniteQuery({
     queryKey: queryKeys.history(sessionId),
+    enabled,
     queryFn: async ({ pageParam }) => {
       const raw = await fetchHistory(sessionId, pageParam, HISTORY_PAGE_SIZE);
       return raw.map((item) => messageFromHistory(item, sessionId));
@@ -72,10 +74,11 @@ export function useConversation(sessionId: string) {
 
   return {
     items,
-    isLoading: history.isPending,
-    error: history.error,
+    isLoading: enabled ? history.isPending : false,
+    // 已退出群聊时不再请求服务端历史，只展示本地缓存
+    error: enabled ? history.error : null,
     refetch: history.refetch,
-    hasMore: Boolean(history.hasNextPage),
+    hasMore: enabled && Boolean(history.hasNextPage),
     loadingMore: history.isFetchingNextPage,
     loadMore: history.fetchNextPage,
   };
@@ -92,7 +95,7 @@ function useDocumentVisible() {
 }
 
 /** 正在查看且页面可见时，把已读游标推进到时间线最大序号 */
-export function useMarkRead(sessionId: string, items: ChatMessage[]) {
+export function useMarkRead(sessionId: string, items: ChatMessage[], enabled = true) {
   const queryClient = useQueryClient();
   const visible = useDocumentVisible();
   const seq = maxSeq(items);
@@ -100,7 +103,7 @@ export function useMarkRead(sessionId: string, items: ChatMessage[]) {
   if (marked.current.sessionId !== sessionId) marked.current = { sessionId, seq: 0 };
 
   useEffect(() => {
-    if (!visible || !seq || seq <= marked.current.seq) return;
+    if (!enabled || !visible || !seq || seq <= marked.current.seq) return;
     const timer = setTimeout(() => {
       marked.current = { sessionId, seq };
       markRead(sessionId, seq)
@@ -111,7 +114,7 @@ export function useMarkRead(sessionId: string, items: ChatMessage[]) {
         });
     }, 500);
     return () => clearTimeout(timer);
-  }, [visible, seq, sessionId, queryClient]);
+  }, [enabled, visible, seq, sessionId, queryClient]);
 }
 
 /** 发送单聊消息：先插入"发送中"条目，ACK 后补全序号；失败可用同一 client_msg_id 重试（服务端幂等） */

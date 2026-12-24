@@ -84,6 +84,25 @@ describe('parseFrame', () => {
     });
   });
 
+  it('parses group system frames (member leave)', () => {
+    expect(
+      parseFrame(
+        '{"type":"group_system","event":"member_leave","session_id":"group:9","msg_id":"group:9-8","msg_seq":8,"group_id":9,"user_id":2,"user_name":"Bob","text":"Bob 退出了群聊","create_time":2000,"timestamp_ms":2000}',
+      ),
+    ).toEqual({
+      type: 'group_system',
+      sessionId: 'group:9',
+      groupId: 9,
+      event: 'member_leave',
+      userId: 2,
+      userName: 'Bob',
+      msgId: 'group:9-8',
+      seq: 8,
+      time: 2000,
+      text: 'Bob 退出了群聊',
+    });
+  });
+
   it('parses read_receipt and typing frames', () => {
     expect(
       parseFrame('{"type":"read_receipt","session_id":"single:1:2","reader":2,"read_seq":7}'),

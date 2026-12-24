@@ -189,12 +189,23 @@ def main() -> int:
         headers=bearer(owner["token"]),
     )
     check.ok("invite new member with join_seq", st == 200 and (inv or {}).get("code") == 0, inv)
+    join_seq = int(((inv or {}).get("data") or {}).get("join_seq", 0) or 0)
     st, hist = http.post(
         "/api/session/history", {"session_id": sid, "limit": 50},
         headers=bearer(newbie["token"]),
     )
     hist_msgs = ((hist or {}).get("data") or {}).get("messages") or []
-    check.ok("join_seq hides pre-join history", st == 200 and len(hist_msgs) == 0, hist)
+    join_notice = next((m for m in hist_msgs if m.get("msg_type") == "system"), None)
+    join_notice_seq = int((join_notice or {}).get("msg_seq", 0) or 0)
+    check.ok(
+        "join_seq hides pre-join history, join system notice visible",
+        st == 200
+        and "group-msg-" not in json.dumps(hist_msgs, ensure_ascii=False)
+        and join_notice is not None
+        and join_notice_seq > join_seq
+        and "加入了群聊" in json.dumps(join_notice, ensure_ascii=False),
+        hist,
+    )
     check.ok("join_seq gives 0 unread before new messages", unread_of(http, newbie["token"], sid) == 0)
     ack = send_group(online[0], gid, "after-join", f"g-aj-{suffix}")
     new_seq = int(ack["msg_id"].rsplit("-", 1)[-1]) if ack and ack.get("msg_id") else 0
@@ -202,7 +213,7 @@ def main() -> int:
     new_msgs = (entry or {}).get("messages") or []
     check.ok(
         "new member only sees messages after join_seq",
-        [m.get("msg_seq") for m in new_msgs] == [new_seq]
+        [m.get("msg_seq") for m in new_msgs] == [join_notice_seq, new_seq]
         and (entry or {}).get("unread") == 1,
         (entry or {}).get("messages"),
     )
