@@ -66,6 +66,7 @@ class HttpApiServer {
     // 群聊接口
     co::Task<void> handleGroupCreate(RequestContextPtr ctx);
     co::Task<void> handleGroupInvite(RequestContextPtr ctx);
+    co::Task<void> handleGroupJoin(RequestContextPtr ctx);
     co::Task<void> handleGroupRemoveMember(RequestContextPtr ctx);
     co::Task<void> handleGroupLeave(RequestContextPtr ctx);
     co::Task<void> handleGroupDisband(RequestContextPtr ctx);

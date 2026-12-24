@@ -253,6 +253,7 @@ void HttpApiServer::onRequest(const RequestContextPtr& ctx) {
         {"/api/group/create", &HttpApiServer::handleGroupCreate},
         {"/api/group/invite", &HttpApiServer::handleGroupInvite},
         {"/api/group/add_members", &HttpApiServer::handleGroupInvite},
+        {"/api/group/join", &HttpApiServer::handleGroupJoin},
         {"/api/group/remove_member", &HttpApiServer::handleGroupRemoveMember},
         {"/api/group/remove", &HttpApiServer::handleGroupRemoveMember},
         {"/api/group/leave", &HttpApiServer::handleGroupLeave},

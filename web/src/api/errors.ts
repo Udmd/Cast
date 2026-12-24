@@ -54,6 +54,8 @@ const serverMessages: [RegExp, string][] = [
   [/^rate limit exceeded/, '操作过于频繁，请稍后再试'],
   [/^too many login failures/, '登录失败次数过多，请稍后再试'],
   [/^invalid account or password$/, '账号或密码错误'],
+  [/^group not found$/, '群聊不存在'],
+  [/^group member limit exceeded/, '群成员已满'],
   [/^invalid password$/, '账号或密码错误'],
   [/^user not found/, '账号不存在，请先注册'],
   [/^account already exists$/, '账号已被注册'],

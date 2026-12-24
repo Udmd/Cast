@@ -7,6 +7,7 @@ import {
   fetchGroupInfo,
   fetchGroupMembers,
   inviteGroupMembers,
+  joinGroup,
   leaveGroup,
   removeGroupMember,
 } from './groups';
@@ -111,4 +112,23 @@ describe('group api', () => {
       expect(sentBody()).toEqual(body);
     }
   });
+
+
+  it('joins a group and maps join_seq / already_member', async () => {
+    respond({
+      code: 0,
+      message: 'ok',
+      data: { group_id: 42, gid: 42, join_seq: 12, already_member: false },
+    });
+    await expect(joinGroup(42)).resolves.toEqual({
+      groupId: 42,
+      joinSeq: 12,
+      alreadyMember: false,
+    });
+    const sent = adapter.mock.calls[0][0] as InternalAxiosRequestConfig;
+    expect(sent.url).toBe('/api/group/join');
+    expect(sentBody()).toEqual({ group_id: 42 });
+  });
 });
+
+

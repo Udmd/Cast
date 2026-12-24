@@ -380,6 +380,121 @@ co::Task<void> HttpApiServer::handleGroupInvite(RequestContextPtr ctx) {
     finish_json(ctx, 0, "ok", data.Dump());
 }
 
+co::Task<void> HttpApiServer::handleGroupJoin(RequestContextPtr ctx) {
+    const int64_t user_id = co_await Authenticate(ctx);
+    if (user_id <= 0) co_return;
+    JsonDoc j;
+    if (!ParseJsonObject(ctx->body, &j)) {
+        finish_error(ctx, 400, "invalid json body");
+        co_return;
+    }
+    int64_t gid = 0;
+    if (!ReadGroupId(j, &gid)) {
+        finish_error(ctx, 400, "group_id required");
+        co_return;
+    }
+    if (!deps_.groups) {
+        finish_error(ctx, 500, "group store unavailable");
+        co_return;
+    }
+    SeriesWork* series = request_series(ctx);
+    auto [iok, ifound, info, ierr] =
+        co_await co::Await<bool, bool, GroupInfo, std::string>([&](auto done) {
+            deps_.groups->GetGroupInfo(series, gid, std::move(done));
+        });
+    if (!iok) {
+        finish_error(ctx, 500, fmt::format("query group failed: {}", ierr));
+        co_return;
+    }
+    if (!ifound) {
+        finish_error(ctx, 404, "group not found");
+        co_return;
+    }
+
+    auto [mok, mfound, member, merr] =
+        co_await co::Await<bool, bool, GroupMemberState, std::string>(
+            [&](auto done) {
+                deps_.groups->GetMember(series, gid, user_id, std::move(done));
+            });
+    if (!mok) {
+        finish_error(ctx, 500, fmt::format("query group member failed: {}", merr));
+        co_return;
+    }
+    if (mfound) {
+        JsonObj data;
+        data.I64("group_id", gid)
+            .I64("gid", gid)
+            .Str("session_id", MakeGroupSessionId(gid))
+            .I64("join_seq", member.join_seq)
+            .Bool("already_member", true);
+        finish_json(ctx, 0, "ok", data.Dump());
+        co_return;
+    }
+
+    auto [cok, count, cerr] =
+        co_await co::Await<bool, int64_t, std::string>([&](auto done) {
+            deps_.groups->CountMembers(series, gid, std::move(done));
+        });
+    if (!cok) {
+        finish_error(ctx, 500, fmt::format("count group members failed: {}", cerr));
+        co_return;
+    }
+    if (count + 1 > group_max_members_) {
+        finish_error(ctx, 400,
+                     fmt::format("group member limit exceeded (max {})",
+                                 group_max_members_));
+        co_return;
+    }
+
+    const std::string session_id = MakeGroupSessionId(gid);
+    const int64_t join_seq =
+        co_await deps_.redis->GetSessionSeq(series, session_id);
+    auto [ok, err] = co_await co::Await<bool, std::string>([&](auto done) {
+        deps_.groups->InsertMember(series, gid, user_id, 0, join_seq,
+                                   std::move(done));
+    });
+    if (!ok) {
+        finish_error(ctx, 500, fmt::format("join group failed: {}", err));
+        co_return;
+    }
+    if (deps_.group_cache) deps_.group_cache->Invalidate(gid);
+    co_await deps_.redis->InvalidateUserGroupCache(series, {user_id});
+
+    // 广播入群系统消息给群内所有成员（包括刚加入的用户本人）。
+    if (deps_.producer) {
+        std::vector<int64_t> targets;
+        auto [lok, ids, lerr] =
+            co_await co::Await<bool, std::vector<int64_t>, std::string>(
+                [&](auto done) {
+                    deps_.groups->ListMemberIds(series, gid, std::move(done));
+                });
+        if (!lok) {
+            LOG_WARN("join notice list members failed gid={} err={}", gid, lerr);
+        } else if (!ids.empty()) {
+            targets = std::move(ids);
+            std::string name = fmt::format("用户 {}", user_id);
+            if (deps_.users) {
+                auto [uok, u, uerr] =
+                    co_await co::Await<bool, User, std::string>([&](auto done) {
+                        deps_.users->GetUserById(series, user_id,
+                                                 std::move(done));
+                    });
+                if (uok && !u.name.empty()) name = u.name;
+            }
+            co_await BroadcastGroupSystemMessage(series, gid, user_id, name,
+                                                 "member_join", targets);
+        }
+    }
+
+    JsonObj data;
+    data.I64("group_id", gid)
+        .I64("gid", gid)
+        .Str("session_id", session_id)
+        .I64("join_seq", join_seq)
+        .Bool("already_member", false);
+    finish_json(ctx, 0, "ok", data.Dump());
+}
+
 co::Task<void> HttpApiServer::handleGroupRemoveMember(RequestContextPtr ctx) {
     const int64_t user_id = co_await Authenticate(ctx);
     if (user_id <= 0) co_return;

@@ -124,6 +124,24 @@ export async function createGroup(
   };
 }
 
+/** 主动加入群聊：POST /api/group/join */
+export async function joinGroup(
+  groupId: number,
+  auth?: AuthOption,
+): Promise<{ groupId: number; joinSeq: number; alreadyMember: boolean }> {
+  const raw = await post<{
+    group_id?: number;
+    gid?: number;
+    join_seq?: number;
+    already_member?: boolean;
+  }>('/api/group/join', { group_id: groupId }, auth);
+  return {
+    groupId: Number(raw.group_id || raw.gid || groupId),
+    joinSeq: Number(raw.join_seq) || 0,
+    alreadyMember: Boolean(raw.already_member),
+  };
+}
+
 /** 邀请成员：POST /api/group/invite */
 export async function inviteGroupMembers(
   groupId: number,

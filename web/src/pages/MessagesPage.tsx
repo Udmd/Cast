@@ -1,6 +1,13 @@
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { App, Badge, Button, Dropdown, Tooltip } from 'antd';
-import { MessageCirclePlus, MessagesSquare, RefreshCw, Trash2, Users } from 'lucide-react';
+import {
+  MessageCirclePlus,
+  MessagesSquare,
+  RefreshCw,
+  Trash2,
+  UserPlus,
+  Users,
+} from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { fetchUnread, listSingleSessions } from '../api/sessions';
@@ -15,6 +22,7 @@ import { SingleConversation } from '../features/chat/SingleConversation';
 import { GroupConversation } from '../features/chat/GroupConversation';
 import { StartChatDialog } from '../features/chat/StartChatDialog';
 import { CreateGroupDialog } from '../features/chat/CreateGroupDialog';
+import { JoinGroupDialog } from '../features/chat/JoinGroupDialog';
 import { singleSessionId } from '../realtime/messages';
 import { useSession } from '../stores/auth-store';
 import { useChatStore } from '../stores/chat-store';
@@ -26,6 +34,7 @@ export function MessagesPage() {
   const { peerId: peerParam, groupId: groupParam } = useParams();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [groupDialogOpen, setGroupDialogOpen] = useState(false);
+  const [joinDialogOpen, setJoinDialogOpen] = useState(false);
 
   const sessions = useQuery({
     queryKey: queryKeys.singleSessions,
@@ -145,6 +154,12 @@ export function MessagesPage() {
     </Button>
   );
 
+  const joinButton = (
+    <Button icon={<UserPlus size={16} />} onClick={() => setJoinDialogOpen(true)}>
+      加入群聊
+    </Button>
+  );
+
   let main;
   if (groupParam) {
     main = validGroup ? (
@@ -157,11 +172,12 @@ export function MessagesPage() {
       <EmptyState
         icon={<MessagesSquare size={24} />}
         title="选择一个会话"
-        description="从左侧选择会话，或发起私聊 / 群聊"
+        description="从左侧选择会话，或发起私聊 / 群聊 / 加入群聊"
         action={
           <span className="empty-actions">
             {startButton}
             {groupButton}
+            {joinButton}
           </span>
         }
       />
@@ -211,6 +227,14 @@ export function MessagesPage() {
                   onClick={() => setGroupDialogOpen(true)}
                 />
               </Tooltip>
+              <Tooltip title="加入群聊">
+                <Button
+                  size="small"
+                  aria-label="加入群聊"
+                  icon={<UserPlus size={16} />}
+                  onClick={() => setJoinDialogOpen(true)}
+                />
+              </Tooltip>
             </span>
           </div>
         </div>
@@ -221,11 +245,12 @@ export function MessagesPage() {
         ) : entries.length === 0 ? (
           <EmptyState
             title="还没有会话"
-            description="发起私聊或创建一个群聊"
+            description="发起私聊、创建或加入群聊"
             action={
               <span className="empty-actions">
                 {startButton}
                 {groupButton}
+                {joinButton}
               </span>
             }
           />
@@ -249,6 +274,10 @@ export function MessagesPage() {
         open={groupDialogOpen}
         onClose={() => setGroupDialogOpen(false)}
         selfId={session.userId}
+      />
+      <JoinGroupDialog
+        open={joinDialogOpen}
+        onClose={() => setJoinDialogOpen(false)}
       />
     </div>
   );
