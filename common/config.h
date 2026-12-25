@@ -54,6 +54,11 @@ struct Config {
     int group_max_members{500};       // 群规模上限，超过建议用聊天室
     int group_member_cache_ms{1000};  // 成员缓存 TTL，上限 1000ms
 
+    // ---- 消息幂等 ----
+    // CLAIMED / PREPARED 状态 TTL；DONE 状态保存 packed 回放 ACK 的 TTL。
+    int idemp_pending_ttl_sec{30};
+    int idemp_done_ttl_sec{86400};
+
     // ---- 消息撤回 / 删除 ----
     int recall_window_sec{120};  // 普通用户可撤回时间窗；管理员不受限
     // 管理员：逗号分隔 uid / account（也支持登录时写入 Redis admin:<uid>）

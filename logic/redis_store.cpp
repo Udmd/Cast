@@ -103,6 +103,77 @@ std::string SpecialSeqKey(const std::string& sid) {
 std::string RecallUserKey(int64_t uid) {
     return fmt::format("recall:user:{}", uid);
 }
+std::string IdempKey(int64_t uid, const std::string& client_msg_id) {
+    return "idemp:" + std::to_string(uid) + ":" + client_msg_id;
+}
+
+// 消息幂等 Claim：KEYS[1]=idemp:{uid}:{cid}
+// ARGV[1]=fingerprint, ARGV[2]=owner, ARGV[3]=pending_ttl_sec
+// 返回 {code, owner, packed}：0=CLAIMED, 1=CONFLICT, 2=IN_FLIGHT,
+// 3=PREPARED, 4=DONE。
+constexpr const char* kIdempClaimScript = R"lua(
+local key = KEYS[1]
+local fp = ARGV[1]
+local owner = ARGV[2]
+local ttl = tonumber(ARGV[3])
+local cur = redis.call('HMGET', key, 'state', 'fingerprint', 'owner', 'packed')
+local state = cur[1]
+if not state then
+  redis.call('HSET', key, 'state', 'CLAIMED', 'fingerprint', fp,
+             'owner', owner)
+  redis.call('EXPIRE', key, ttl)
+  return {0, owner, ''}
+end
+if (cur[2] or '') ~= fp then
+  return {1, '', ''}
+end
+if state == 'CLAIMED' then
+  return {2, '', ''}
+elseif state == 'PREPARED' then
+  return {3, cur[3] or '', cur[4] or ''}
+elseif state == 'DONE' then
+  return {4, cur[3] or '', cur[4] or ''}
+end
+return {1, '', ''}
+)lua";
+
+// Prepare：KEYS[1]=idemp key
+// ARGV[1]=owner, ARGV[2]=packed, ARGV[3]=pending_ttl_sec
+constexpr const char* kIdempPrepareScript = R"lua(
+local cur = redis.call('HMGET', KEYS[1], 'state', 'owner')
+if cur[1] == 'CLAIMED' and cur[2] == ARGV[1] then
+  redis.call('HSET', KEYS[1], 'state', 'PREPARED', 'packed', ARGV[2])
+  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
+  return 1
+end
+return 0
+)lua";
+
+// Complete：KEYS[1]=idemp key
+// ARGV[1]=owner, ARGV[2]=packed, ARGV[3]=done_ttl_sec
+constexpr const char* kIdempCompleteScript = R"lua(
+local cur = redis.call('HMGET', KEYS[1], 'state', 'owner')
+if cur[1] == 'DONE' then
+  return 1
+end
+if cur[1] == 'PREPARED' and cur[2] == ARGV[1] then
+  redis.call('HSET', KEYS[1], 'state', 'DONE', 'packed', ARGV[2])
+  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
+  return 1
+end
+return 0
+)lua";
+
+// Abort：仅当状态仍为 CLAIMED 且 owner 相等时删除 key。
+// 严禁对 session:{sid}:seq 执行 DECR（序号只增不减）。
+constexpr const char* kIdempAbortScript = R"lua(
+local cur = redis.call('HMGET', KEYS[1], 'state', 'owner')
+if cur[1] == 'CLAIMED' and cur[2] == ARGV[1] then
+  redis.call('DEL', KEYS[1])
+  return 1
+end
+return 0
+)lua";
 
 constexpr int64_t kHotMaxSessions = 2048;
 
@@ -933,6 +1004,128 @@ co::Task<bool> RedisStore::TryAcquireThrottle(SeriesWork* cur, std::string key,
     co_return r.reply.is_string() && r.reply.data().s == "OK";
 }
 
+
+co::Task<RedisStore::IdempClaimResult> RedisStore::ClaimIdempotency(
+    SeriesWork* cur, int64_t user_id, std::string client_msg_id,
+    std::string fingerprint, std::string owner, int pending_ttl_sec) {
+    IdempClaimResult result;
+    if (user_id <= 0 || client_msg_id.empty() || fingerprint.empty() ||
+        owner.empty()) {
+        co_return result;
+    }
+    if (pending_ttl_sec <= 0) pending_ttl_sec = 30;
+    const Cmd cmd{"EVAL",
+                  {kIdempClaimScript,
+                   "1",
+                   IdempKey(user_id, client_msg_id),
+                   std::move(fingerprint),
+                   std::move(owner),
+                   std::to_string(pending_ttl_sec)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_array() || r.reply.size() < 1) co_return result;
+    const int64_t code = r.reply[0].is_integer()
+                             ? r.reply[0].integer()
+                             : ReplyInt(r.reply[0]);
+    switch (code) {
+        case 0:
+            result.status = IdempClaimStatus::kClaimed;
+            break;
+        case 1:
+            result.status = IdempClaimStatus::kConflict;
+            break;
+        case 2:
+            result.status = IdempClaimStatus::kInFlight;
+            break;
+        case 3:
+            result.status = IdempClaimStatus::kPrepared;
+            break;
+        case 4:
+            result.status = IdempClaimStatus::kDone;
+            break;
+        default:
+            co_return IdempClaimResult{};
+    }
+    if (r.reply.size() >= 3 && r.reply[1].is_string() &&
+        r.reply[2].is_string()) {
+        result.owner = r.reply[1].data().s;
+        result.packed = r.reply[2].data().s;
+    } else if (r.reply.size() >= 2 && r.reply[1].is_string()) {
+        // CLAIMED 时 Lua 返回 {0, owner, ''}，后面元素可能被空串省略。
+        result.owner = r.reply[1].data().s;
+    }
+    co_return result;
+}
+
+co::Task<bool> RedisStore::PrepareIdempotency(
+    SeriesWork* cur, int64_t user_id, std::string client_msg_id,
+    std::string owner, std::string packed, int pending_ttl_sec) {
+    if (user_id <= 0 || client_msg_id.empty() || owner.empty() ||
+        packed.empty()) {
+        co_return false;
+    }
+    if (pending_ttl_sec <= 0) pending_ttl_sec = 30;
+    const Cmd cmd{"EVAL",
+                  {kIdempPrepareScript,
+                   "1",
+                   IdempKey(user_id, client_msg_id),
+                   std::move(owner),
+                   std::move(packed),
+                   std::to_string(pending_ttl_sec)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok) {
+        LOG_WARN("idemp prepare failed uid={} cid={}", user_id, client_msg_id);
+        co_return false;
+    }
+    const int64_t ok = r.reply.is_integer() ? r.reply.integer()
+                                            : ReplyInt(r.reply);
+    co_return ok == 1;
+}
+
+co::Task<bool> RedisStore::CompleteIdempotency(
+    SeriesWork* cur, int64_t user_id, std::string client_msg_id,
+    std::string owner, std::string packed, int done_ttl_sec) {
+    if (user_id <= 0 || client_msg_id.empty() || owner.empty() ||
+        packed.empty()) {
+        co_return false;
+    }
+    if (done_ttl_sec <= 0) done_ttl_sec = 86400;
+    const Cmd cmd{"EVAL",
+                  {kIdempCompleteScript,
+                   "1",
+                   IdempKey(user_id, client_msg_id),
+                   std::move(owner),
+                   std::move(packed),
+                   std::to_string(done_ttl_sec)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok) {
+        LOG_WARN("idemp complete failed uid={} cid={}", user_id, client_msg_id);
+        co_return false;
+    }
+    const int64_t ok = r.reply.is_integer() ? r.reply.integer()
+                                            : ReplyInt(r.reply);
+    co_return ok == 1;
+}
+
+co::Task<bool> RedisStore::AbortIdempotency(SeriesWork* cur, int64_t user_id,
+                                            std::string client_msg_id,
+                                            std::string owner) {
+    if (user_id <= 0 || client_msg_id.empty() || owner.empty()) {
+        co_return false;
+    }
+    const Cmd cmd{"EVAL",
+                  {kIdempAbortScript,
+                   "1",
+                   IdempKey(user_id, client_msg_id),
+                   std::move(owner)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok) {
+        LOG_WARN("idemp abort failed uid={} cid={}", user_id, client_msg_id);
+        co_return false;
+    }
+    const int64_t ok = r.reply.is_integer() ? r.reply.integer()
+                                            : ReplyInt(r.reply);
+    co_return ok == 1;
+}
 
 co::Task<bool> RedisStore::RecordRecallSeqs(SeriesWork* cur,
                                             std::string session_id,

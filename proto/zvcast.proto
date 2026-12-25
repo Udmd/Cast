@@ -45,7 +45,7 @@ message ChatMessage {
   int64 timestamp_ms = 5;
   MsgType msg_type = 6;
   string content_json = 7;   // 推送帧 JSON，Comet 原样下发
-  string client_msg_id = 8;  // 客户端 ID：只用于 ACK 匹配（基础版不做幂等）
+  string client_msg_id = 8;  // 客户端 ID：幂等键 + ACK 匹配
   // MSG_TYPE_RECALL 时携带被撤回原消息的元数据（Persist 用它更新/建撤回墓碑）。
   int64 recall_msg_seq = 9;
   int64 recall_target_sender_id = 10;

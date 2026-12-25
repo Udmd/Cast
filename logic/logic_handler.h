@@ -61,6 +61,12 @@ class LogicHandler {
     bool IsAdminUid(int64_t uid) const;
     // 每用户 / 每会话发言令牌桶；必须在 IncrSessionSeq 之前调用。
     bool AllowSend(int64_t uid, const std::string& session_id);
+    // Complete 幂等状态（DONE），失败重试最多 3 次；仍失败只记 ERROR 日志。
+    co::Task<bool> CompleteIdempotencyWithRetry(SeriesWork* series,
+                                                int64_t uid,
+                                                std::string client_msg_id,
+                                                std::string owner,
+                                                std::string packed);
 
     RedisStore* redis_;
     KafkaProducer* producer_;  // topic push_to_comet
@@ -72,6 +78,8 @@ class LogicHandler {
     ShardedRateLimiter send_limiter_{64};
     int recall_window_sec_{120};
     int group_cache_ttl_ms_{1000};
+    int idemp_pending_ttl_sec_{30};
+    int idemp_done_ttl_sec_{86400};
     std::set<int64_t> admin_user_ids_;
     std::map<std::string, std::string> comet_addrs_;  // comet_id → host:port
     CometSrpcClient comet_client_;  // typing 直连目标 Comet Push RPC

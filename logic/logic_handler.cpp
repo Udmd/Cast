@@ -11,6 +11,7 @@
 #include "json_util.h"
 #include "logging.h"
 #include "model.h"
+#include "msg_idemp.h"
 
 namespace zvcast {
 namespace {
@@ -100,6 +101,11 @@ LogicHandler::LogicHandler(RedisStore* redis, KafkaProducer* producer,
       group_cache_ttl_ms_(cfg.group_member_cache_ms > 0
                               ? std::min(cfg.group_member_cache_ms, 1000)
                               : 1000),
+      idemp_pending_ttl_sec_(cfg.idemp_pending_ttl_sec > 0
+                                 ? cfg.idemp_pending_ttl_sec
+                                 : 30),
+      idemp_done_ttl_sec_(cfg.idemp_done_ttl_sec > 0 ? cfg.idemp_done_ttl_sec
+                                                     : 86400),
       admin_user_ids_(ParseAdminIds(cfg.admin_user_ids)),
       comet_addrs_(ParseCometTargets(cfg.comet_targets)) {
     // 单机默认部署兼容：logic.conf 没写 comet_targets 时也能把 typing 推到本机 comet-1。
@@ -134,6 +140,20 @@ bool LogicHandler::AllowSend(int64_t uid, const std::string& session_id) {
 
 bool LogicHandler::IsAdminUid(int64_t uid) const {
     return uid > 0 && admin_user_ids_.count(uid) > 0;
+}
+
+co::Task<bool> LogicHandler::CompleteIdempotencyWithRetry(
+    SeriesWork* series, int64_t uid, std::string client_msg_id,
+    std::string owner, std::string packed) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const bool ok = co_await redis_->CompleteIdempotency(
+            series, uid, client_msg_id, owner, packed, idemp_done_ttl_sec_);
+        if (ok) co_return true;
+    }
+    LOG_ERROR(
+        "idempotency complete failed after retries uid={} cid={}",
+        uid, client_msg_id);
+    co_return false;
 }
 
 co::Task<void> LogicHandler::VerifyToken(SeriesWork* series,
@@ -193,8 +213,103 @@ co::Task<void> LogicHandler::SendChat(SeriesWork* series,
     }
     const std::string session_id = MakeSingleSessionId(from, to);
 
+    // 0. 幂等：client_msg_id 为空跳过；否则先 Claim（在限流与 INCR 之前，
+    //    DONE 回放不占号也不消耗发号配额）。
+    const bool idemp_on = !req->client_msg_id().empty();
+    std::string idemp_owner;
+    bool claimed = false;
+    if (idemp_on) {
+        idemp_owner = MakeIdempOwner();
+        const std::string fingerprint = ComputeMsgFingerprint(
+            from.value(), static_cast<int>(req->scene()), to.value(), 0,
+            req->content_json());
+        const RedisStore::IdempClaimResult claim =
+            co_await redis_->ClaimIdempotency(
+                series, from.value(), req->client_msg_id(), fingerprint,
+                idemp_owner, idemp_pending_ttl_sec_);
+        if (claim.status == RedisStore::IdempClaimStatus::kError) {
+            SetError(resp->mutable_error(), 500, "idempotency claim failed");
+            co_return;
+        }
+        if (claim.status == RedisStore::IdempClaimStatus::kConflict) {
+            SetError(resp->mutable_error(), 409,
+                     "client_msg_id payload conflict");
+            co_return;
+        }
+        if (claim.status == RedisStore::IdempClaimStatus::kInFlight) {
+            SetError(resp->mutable_error(), 409, "message is in flight");
+            co_return;
+        }
+        if (claim.status == RedisStore::IdempClaimStatus::kDone ||
+            claim.status == RedisStore::IdempClaimStatus::kPrepared) {
+            ChatMessage cm;
+            if (!UnpackFullIdempotency(claim.packed, &cm)) {
+                LOG_ERROR("corrupt idempotency packed uid={} cid={}",
+                          from.value(), req->client_msg_id());
+                SetError(resp->mutable_error(), 500,
+                         "corrupt idempotency state");
+                co_return;
+            }
+            if (claim.status == RedisStore::IdempClaimStatus::kDone) {
+                // 回放原 ACK，并补写一次热窗口（可能已被裁剪或丢失）。
+                const bool hot_ok = co_await redis_->AddHotMessage(
+                    series, cm.session_id(), cm.msg_seq(),
+                    HotMessageToJson(cm), from.value(), to.value(),
+                    cm.timestamp_ms());
+                if (!hot_ok) {
+                    LOG_WARN("AddHotMessage replay failed session={} seq={}",
+                             cm.session_id(), cm.msg_seq());
+                }
+                *resp->mutable_message() = std::move(cm);
+                SetError(resp->mutable_error(), 0, "ok");
+                co_return;
+            }
+            // PREPARED：禁止再次 INCR，复用原 ChatMessage 重投 Kafka。
+            const std::string sealed_owner =
+                claim.owner.empty() ? idemp_owner : claim.owner;
+            PushToCometRequest record =
+                BuildRecord(*req, cm, cm.session_id(), from.value(),
+                            to.value());
+            std::string payload;
+            if (!record.SerializeToString(&payload)) {
+                SetError(resp->mutable_error(), 500,
+                         "serialize kafka record failed");
+                co_return;
+            }
+            const bool resent = co_await co::Await<bool>([&](auto done) {
+                producer_->Produce(series, cm.session_id(), payload,
+                                   std::move(done));
+            });
+            if (!resent) {
+                LOG_ERROR("Kafka replay failed session={} seq={}",
+                          cm.session_id(), cm.msg_seq());
+                SetError(resp->mutable_error(), 500,
+                         "send message to kafka failed");
+                co_return;
+            }
+            const bool hot_ok = co_await redis_->AddHotMessage(
+                series, cm.session_id(), cm.msg_seq(), HotMessageToJson(cm),
+                from.value(), to.value(), cm.timestamp_ms());
+            if (!hot_ok) {
+                LOG_WARN("AddHotMessage replay failed session={} seq={}",
+                         cm.session_id(), cm.msg_seq());
+            }
+            co_await CompleteIdempotencyWithRetry(
+                series, from.value(), req->client_msg_id(), sealed_owner,
+                claim.packed);
+            *resp->mutable_message() = std::move(cm);
+            SetError(resp->mutable_error(), 0, "ok");
+            co_return;
+        }
+        claimed = true;  // kClaimed
+    }
+
     // 限流判定必须在 INCR 发号之前：超限不占用 session 序号。
     if (!AllowSend(from.value(), session_id)) {
+        if (claimed) {
+            co_await redis_->AbortIdempotency(
+                series, from.value(), req->client_msg_id(), idemp_owner);
+        }
         SetError(resp->mutable_error(), 1007, "rate limit exceeded: send too fast");
         co_return;
     }
@@ -202,12 +317,37 @@ co::Task<void> LogicHandler::SendChat(SeriesWork* series,
     // 1. 发号：会话内单调递增，Redis INCR 是唯一权威源。
     const int64_t msg_seq = co_await redis_->IncrSessionSeq(series, session_id);
     if (msg_seq <= 0) {
+        // 序号没发出去：只清理自己的 CLAIMED 状态，绝不 DECR。
+        if (claimed) {
+            co_await redis_->AbortIdempotency(
+                series, from.value(), req->client_msg_id(), idemp_owner);
+        }
         SetError(resp->mutable_error(), 500, "allocate msg_seq failed");
         co_return;
     }
 
-    // 2. 一条 Kafka 记录，Push 组和 Persist 组都读它。key=session_id：同会话同分区，保序。
+    // 2. 组好完整 ChatMessage 并封存 packed，然后才允许发 Kafka。
     ChatMessage cm = BuildChatMessage(*req, session_id, msg_seq);
+    std::string packed;
+    if (claimed) {
+        packed = PackFullIdempotency(cm);
+        if (packed.empty()) {
+            SetError(resp->mutable_error(), 500,
+                     "pack idempotency state failed");
+            co_return;
+        }
+        const bool prepared = co_await redis_->PrepareIdempotency(
+            series, from.value(), req->client_msg_id(), idemp_owner, packed,
+            idemp_pending_ttl_sec_);
+        if (!prepared) {
+            LOG_ERROR("idempotency prepare failed uid={} cid={} session={} seq={}",
+                      from.value(), req->client_msg_id(), session_id, msg_seq);
+            SetError(resp->mutable_error(), 500, "idempotency prepare failed");
+            co_return;
+        }
+    }
+
+    // 3. 一条 Kafka 记录，Push 组和 Persist 组都读它。key=session_id：同会话同分区，保序。
     PushToCometRequest record =
         BuildRecord(*req, cm, session_id, from.value(), to.value());
     std::string payload;
@@ -216,7 +356,8 @@ co::Task<void> LogicHandler::SendChat(SeriesWork* series,
         co_return;
     }
 
-    // 3. acks=all 确认之后才算「系统已接收」。失败时号已经占掉了，不回退。
+    // 4. acks=all 确认之后才算「系统已接收」。失败时号已经占掉了，不回退；
+    //    幂等状态停在 PREPARED，下次重发复用原 msg_seq 重投。
     const bool sent = co_await co::Await<bool>([&](auto done) {
         producer_->Produce(series, session_id, payload, std::move(done));
     });
@@ -226,13 +367,19 @@ co::Task<void> LogicHandler::SendChat(SeriesWork* series,
         co_return;
     }
 
-    // 4. 写 Redis 热窗口：ACK 后立刻 /api/sync 或 history 就能读到，不等 Job 落盘。
+    // 5. 写 Redis 热窗口：ACK 后立刻 /api/sync 或 history 就能读到，不等 Job 落盘。
     const std::string hot_json = HotMessageToJson(cm);
     const bool hot_ok = co_await redis_->AddHotMessage(
         series, session_id, msg_seq, hot_json, from.value(), to.value(),
         cm.timestamp_ms());
     if (!hot_ok) {
         LOG_WARN("AddHotMessage failed session={} seq={}", session_id, msg_seq);
+    }
+
+    // 6. 已确认送达：幂等状态推进到 DONE，后续同 ID 重发直接回放 ACK。
+    if (claimed) {
+        co_await CompleteIdempotencyWithRetry(
+            series, from.value(), req->client_msg_id(), idemp_owner, packed);
     }
 
     *resp->mutable_message() = std::move(cm);
@@ -282,16 +429,140 @@ co::Task<void> LogicHandler::SendGroupChat(SeriesWork* series,
         co_return;
     }
     const std::string session_id = MakeGroupSessionId(gid);
+
+    const bool idemp_on = !req->client_msg_id().empty();
+    std::string idemp_owner;
+    bool claimed = false;
+    if (idemp_on) {
+        idemp_owner = MakeIdempOwner();
+        const std::string fingerprint = ComputeMsgFingerprint(
+            from.value(), static_cast<int>(req->scene()), 0, 0,
+            req->content_json());
+        const RedisStore::IdempClaimResult claim =
+            co_await redis_->ClaimIdempotency(
+                series, from.value(), req->client_msg_id(), fingerprint,
+                idemp_owner, idemp_pending_ttl_sec_);
+        if (claim.status == RedisStore::IdempClaimStatus::kError) {
+            SetError(resp->mutable_error(), 500, "idempotency claim failed");
+            co_return;
+        }
+        if (claim.status == RedisStore::IdempClaimStatus::kConflict) {
+            SetError(resp->mutable_error(), 409,
+                     "client_msg_id payload conflict");
+            co_return;
+        }
+        if (claim.status == RedisStore::IdempClaimStatus::kInFlight) {
+            SetError(resp->mutable_error(), 409, "message is in flight");
+            co_return;
+        }
+        if (claim.status == RedisStore::IdempClaimStatus::kDone ||
+            claim.status == RedisStore::IdempClaimStatus::kPrepared) {
+            ChatMessage cm;
+            if (!UnpackFullIdempotency(claim.packed, &cm)) {
+                LOG_ERROR("corrupt idempotency packed uid={} cid={}",
+                          from.value(), req->client_msg_id());
+                SetError(resp->mutable_error(), 500,
+                         "corrupt idempotency state");
+                co_return;
+            }
+            if (claim.status == RedisStore::IdempClaimStatus::kDone) {
+                if (!co_await redis_->AddHotMessage(
+                        series, cm.session_id(), cm.msg_seq(),
+                        HotMessageToJson(cm), from.value(), 0,
+                        cm.timestamp_ms())) {
+                    LOG_WARN("AddHotMessage replay group failed session={} seq={}",
+                             cm.session_id(), cm.msg_seq());
+                }
+                *resp->mutable_message() = std::move(cm);
+                SetError(resp->mutable_error(), 0, "ok");
+                co_return;
+            }
+            // PREPARED：禁止再次 INCR，复用原 ChatMessage 重投 Kafka。
+            const std::string sealed_owner =
+                claim.owner.empty() ? idemp_owner : claim.owner;
+            PushToCometRequest record;
+            record.set_kind(PUSH_KIND_MESSAGE);
+            *record.mutable_message() = cm;
+            record.set_scene(SCENE_GROUP);
+            record.set_to_user_id(0);
+            record.set_src_comet_id(req->comet_id());
+            record.set_src_conn_id(req->conn_id());
+            for (int64_t uid : *members) {
+                if (uid <= 0) continue;
+                auto* target = record.add_targets();
+                target->set_user_id(uid);
+                if (uid == from.value()) target->set_from_self(true);
+            }
+            std::string payload;
+            if (!record.SerializeToString(&payload)) {
+                SetError(resp->mutable_error(), 500,
+                         "serialize kafka record failed");
+                co_return;
+            }
+            const bool resent = co_await co::Await<bool>([&](auto done) {
+                producer_->Produce(series, cm.session_id(), payload,
+                                   std::move(done));
+            });
+            if (!resent) {
+                LOG_ERROR("Kafka replay group failed session={} seq={}",
+                          cm.session_id(), cm.msg_seq());
+                SetError(resp->mutable_error(), 500,
+                         "send message to kafka failed");
+                co_return;
+            }
+            if (!co_await redis_->AddHotMessage(
+                    series, cm.session_id(), cm.msg_seq(),
+                    HotMessageToJson(cm), from.value(), 0,
+                    cm.timestamp_ms())) {
+                LOG_WARN("AddHotMessage replay group failed session={} seq={}",
+                         cm.session_id(), cm.msg_seq());
+            }
+            co_await CompleteIdempotencyWithRetry(
+                series, from.value(), req->client_msg_id(), sealed_owner,
+                claim.packed);
+            *resp->mutable_message() = std::move(cm);
+            SetError(resp->mutable_error(), 0, "ok");
+            co_return;
+        }
+        claimed = true;
+    }
+
     if (!AllowSend(from.value(), session_id)) {
+        if (claimed) {
+            co_await redis_->AbortIdempotency(
+                series, from.value(), req->client_msg_id(), idemp_owner);
+        }
         SetError(resp->mutable_error(), 1007, "rate limit exceeded: send too fast");
         co_return;
     }
     const int64_t msg_seq = co_await redis_->IncrSessionSeq(series, session_id);
     if (msg_seq <= 0) {
+        if (claimed) {
+            co_await redis_->AbortIdempotency(
+                series, from.value(), req->client_msg_id(), idemp_owner);
+        }
         SetError(resp->mutable_error(), 500, "allocate msg_seq failed");
         co_return;
     }
     ChatMessage cm = BuildChatMessage(*req, session_id, msg_seq);
+    std::string packed;
+    if (claimed) {
+        packed = PackFullIdempotency(cm);
+        if (packed.empty()) {
+            SetError(resp->mutable_error(), 500,
+                     "pack idempotency state failed");
+            co_return;
+        }
+        const bool prepared = co_await redis_->PrepareIdempotency(
+            series, from.value(), req->client_msg_id(), idemp_owner, packed,
+            idemp_pending_ttl_sec_);
+        if (!prepared) {
+            LOG_ERROR("idempotency prepare failed uid={} cid={} session={} seq={}",
+                      from.value(), req->client_msg_id(), session_id, msg_seq);
+            SetError(resp->mutable_error(), 500, "idempotency prepare failed");
+            co_return;
+        }
+    }
     PushToCometRequest record;
     record.set_kind(PUSH_KIND_MESSAGE);
     *record.mutable_message() = cm;
@@ -326,6 +597,10 @@ co::Task<void> LogicHandler::SendGroupChat(SeriesWork* series,
                                         cm.timestamp_ms())) {
         LOG_WARN("AddHotMessage group failed session={} seq={}", session_id,
                  msg_seq);
+    }
+    if (claimed) {
+        co_await CompleteIdempotencyWithRetry(
+            series, from.value(), req->client_msg_id(), idemp_owner, packed);
     }
 
     *resp->mutable_message() = std::move(cm);

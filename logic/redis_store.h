@@ -26,8 +26,24 @@ namespace zvcast {
 //   read:<uid>            HASH    session_id→read_seq 读缓存（含 _loaded 标记）
 //   hidden:<uid>          HASH    "session_id:msg_seq"→1 仅自己删除集合缓存（含 _loaded）
 //   admin:<uid>           STRING  登录时写入的管理员标记
+//   idemp:{uid}:{cid}     HASH    消息幂等状态机（CLAIMED / PREPARED / DONE）
 class RedisStore {
    public:
+    // ---- 消息幂等状态机 ----
+    enum class IdempClaimStatus {
+        kError = 0,     // Redis 出错
+        kClaimed = 1,   // 抢占成功，可继续 INCR
+        kConflict = 2,  // 同 client_msg_id 指纹不同（409）
+        kInFlight = 3,  // 同指纹仍在 CLAIMED（409）
+        kPrepared = 4,  // 已封存，复用 owner + packed 重投 Kafka
+        kDone = 5,      // 已完成，复用 packed 回放 ACK
+    };
+    struct IdempClaimResult {
+        IdempClaimStatus status{IdempClaimStatus::kError};
+        std::string owner;
+        std::string packed;
+    };
+
     struct HotQuery {
         std::string session_id;
         int64_t cursor{0};
@@ -185,6 +201,28 @@ class RedisStore {
     // true = 本次拿到配额；false = 被节流或 Redis 出错。
     co::Task<bool> TryAcquireThrottle(SeriesWork* cur, std::string key,
                                       int ttl_seconds);
+
+    // Claim：key 不存在时写入 CLAIMED(fingerprint, owner) 并设置 pending TTL；
+    // 已存在时按指纹与状态返回冲突 / 在飞 / PREPARED(owner, packed) / DONE(packed)。
+    co::Task<IdempClaimResult> ClaimIdempotency(SeriesWork* cur, int64_t user_id,
+                                                std::string client_msg_id,
+                                                std::string fingerprint,
+                                                std::string owner,
+                                                int pending_ttl_sec);
+    // Prepare：原子校验 owner，把 CLAIMED 推进到 PREPARED 并封存 packed。
+    co::Task<bool> PrepareIdempotency(SeriesWork* cur, int64_t user_id,
+                                      std::string client_msg_id,
+                                      std::string owner, std::string packed,
+                                      int pending_ttl_sec);
+    // Complete：Kafka acks=all 后把 PREPARED 推进到 DONE（保存 packed）。
+    co::Task<bool> CompleteIdempotency(SeriesWork* cur, int64_t user_id,
+                                       std::string client_msg_id,
+                                       std::string owner, std::string packed,
+                                       int done_ttl_sec);
+    // Abort：仅在仍为 CLAIMED 且 owner 相等时删除 key；绝不 DECR 序号。
+    co::Task<bool> AbortIdempotency(SeriesWork* cur, int64_t user_id,
+                                    std::string client_msg_id,
+                                    std::string owner);
 
     // 撤回计数辅助：special:<sid> ZSET 记录被撤回原消息序号与撤回控制消息序号
     // （它们不计入未读）；recall:user:<uid> SET 标记该用户有撤回的会话。

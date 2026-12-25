@@ -167,6 +167,10 @@ Config LoadConfig(const std::string& path) {
             cfg.group_max_members = as_int(cfg.group_max_members);
         else if (key == "group_member_cache_ms")
             cfg.group_member_cache_ms = as_int(cfg.group_member_cache_ms);
+        else if (key == "idemp_pending_ttl_sec")
+            cfg.idemp_pending_ttl_sec = as_int(cfg.idemp_pending_ttl_sec);
+        else if (key == "idemp_done_ttl_sec")
+            cfg.idemp_done_ttl_sec = as_int(cfg.idemp_done_ttl_sec);
         else if (key == "recall_window_sec")
             cfg.recall_window_sec = as_int(cfg.recall_window_sec);
         else if (key == "admin_user_ids")
