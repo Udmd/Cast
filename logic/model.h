@@ -15,7 +15,11 @@ struct User {
     int64_t id{0};              // 用户主键
     std::string account;        // 登录账号
     std::string name;           // 展示名
-    std::string password_hash;  // 演示项目：客户端已 MD5 的密码
+    std::string password_algo;  // 加密算法标识，如 pbkdf2_sha256
+    int password_iterations{0}; // 迭代次数（全库统一配置写入）
+    std::string password_salt;  // 每个用户唯一的 16 字节随机盐（hex）
+    std::string password_hash;  // 派生哈希（hex）；旧行可能是 32 位 MD5 或组合串
+    bool password_legacy_format{false};  // 旧组合串已拆解到字段，需回写分列
 };
 
 enum class SessionType {

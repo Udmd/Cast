@@ -75,18 +75,28 @@ co::Task<void> HttpApiServer::handleRegister(RequestContextPtr ctx) {
         co_return;
     }
 
-    // PBKDF2 在 workflow 计算队列执行，不占 HTTP handler 线程。
-    auto hashed = co_await HashPasswordOnCompute(series, password,
-                                                 password_iterations_);
+    // 口令慢哈希在 workflow 计算队列执行，不占 HTTP handler 线程。
+    const PasswordHashPolicy hash_policy{password_algorithm_,
+                                         password_iterations_};
+    auto hashed =
+        co_await HashPasswordOnCompute(series, password, hash_policy);
     if (!hashed.ok) {
         finish_error(ctx, 500,
                      fmt::format("hash password failed: {}", hashed.error));
         co_return;
     }
 
+    const ParsedPasswordHash hash_fields = ParsePasswordHash(hashed.hash);
+    if (!hash_fields.ok) {
+        finish_error(ctx, 500, "hash password failed: invalid encoded hash");
+        co_return;
+    }
     auto [created, user_id, create_err] =
         co_await co::Await<bool, int64_t, std::string>([&](auto done) {
-            deps_.users->CreateUser(series, account, name, hashed.hash,
+            deps_.users->CreateUser(series, account, name,
+                                    hash_fields.algorithm,
+                                    hash_fields.iterations,
+                                    hash_fields.salt_hex, hash_fields.hash_hex,
                                     std::move(done));
         });
     if (!created) {
@@ -135,11 +145,23 @@ co::Task<void> HttpApiServer::handleLogin(RequestContextPtr ctx) {
 
     // 账号不存在时也用占位哈希跑一次等价 PBKDF2 校验；错误码与提示完全相同，
     // 避免通过响应码或耗时枚举已注册账号。
-    const std::string& stored_hash =
-        found ? user.password_hash : dummy_password_hash_;
-    PasswordVerification verified =
-        co_await VerifyPasswordOnCompute(series, password, stored_hash,
-                                         password_iterations_);
+    // 正常新行直接用分列字段拼出校验串；旧 32 位 MD5 行保持原样走旧格式校验。
+    std::string stored_hash = dummy_password_hash_;
+    if (found) {
+        if (!user.password_salt.empty() &&
+            user.password_hash.find('$') == std::string::npos &&
+            user.password_iterations > 0 && !user.password_algo.empty()) {
+            stored_hash = fmt::format("{}${}${}${}", user.password_algo,
+                                      user.password_iterations,
+                                      user.password_salt, user.password_hash);
+        } else {
+            stored_hash = user.password_hash;
+        }
+    }
+    const PasswordHashPolicy verify_policy{password_algorithm_,
+                                           password_iterations_};
+    PasswordVerification verified = co_await VerifyPasswordOnCompute(
+        series, password, stored_hash, verify_policy);
     if (!found || !verified.valid) {
         if (found && !verified.error.empty()) {
             LOG_WARN("verify password failed uid={} err={}", user.id,
@@ -158,11 +180,34 @@ co::Task<void> HttpApiServer::handleLogin(RequestContextPtr ctx) {
         co_await deps_.redis->ResetLoginFailures(series, account_key, ip);
     }
 
-    // 平滑迁移：旧 32 位 hex 登录成功后升级为 PBKDF2；迭代次数调高后同理。
+    // 平滑迁移：旧 32 位 hex / 算法变化 / 迭代次数调高时，按当前策略重新哈希并
+    // 回写 algo/iterations/salt/hash 四列；旧 algo$iter$salt$hash 组合串行也顺手拆分回写。
+    std::string new_algo;
+    int new_iterations = 0;
+    std::string new_salt;
+    std::string new_hash;
+    bool need_db_update = false;
     if (verified.needs_upgrade && !verified.upgraded_hash.empty()) {
+        const ParsedPasswordHash parsed_new =
+            ParsePasswordHash(verified.upgraded_hash);
+        if (parsed_new.ok) {
+            new_algo = parsed_new.algorithm;
+            new_iterations = parsed_new.iterations;
+            new_salt = parsed_new.salt_hex;
+            new_hash = parsed_new.hash_hex;
+            need_db_update = true;
+        }
+    } else if (user.password_legacy_format) {
+        new_algo = user.password_algo;
+        new_iterations = user.password_iterations;
+        new_salt = user.password_salt;
+        new_hash = user.password_hash;
+        need_db_update = true;
+    }
+    if (need_db_update) {
         auto [uok, uerr] = co_await co::Await<bool, std::string>([&](auto done) {
-            deps_.users->UpdatePasswordHash(series, user.id,
-                                            verified.upgraded_hash,
+            deps_.users->UpdatePasswordHash(series, user.id, new_algo,
+                                            new_iterations, new_salt, new_hash,
                                             std::move(done));
         });
         if (!uok) {

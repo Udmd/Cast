@@ -13,14 +13,19 @@ namespace sql {
 namespace user {
 
 inline constexpr std::string_view kSelectCols =
-    "id, account, name, password_hash";
-inline constexpr std::string_view kInsertCols = "account, name, password_hash";
+    "id, account, name, password_algo, password_iterations, password_salt, "
+    "password_hash";
+inline constexpr std::string_view kInsertCols =
+    "account, name, password_algo, password_iterations, password_salt, "
+    "password_hash";
 
 inline std::string Insert(const std::string& account, const std::string& name,
-                          const std::string& password_hash) {
-    return fmt::format("INSERT INTO user({}) VALUES({}, {}, {})", kInsertCols,
-                       SqlQuote(account), SqlQuote(name),
-                       SqlQuote(password_hash));
+                          const std::string& algorithm, int iterations,
+                          const std::string& salt, const std::string& hash) {
+    return fmt::format("INSERT INTO user({}) VALUES({}, {}, {}, {}, {}, {})",
+                       kInsertCols, SqlQuote(account), SqlQuote(name),
+                       SqlQuote(algorithm), iterations, SqlQuote(salt),
+                       SqlQuote(hash));
 }
 
 inline std::string SelectByAccount(const std::string& account) {
@@ -29,9 +34,14 @@ inline std::string SelectByAccount(const std::string& account) {
 }
 
 inline std::string UpdatePasswordHash(int64_t user_id,
-                                      const std::string& password_hash) {
-    return fmt::format("UPDATE user SET password_hash = {} WHERE id = {}",
-                       SqlQuote(password_hash), user_id);
+                                      const std::string& algorithm,
+                                      int iterations, const std::string& salt,
+                                      const std::string& hash) {
+    return fmt::format(
+        "UPDATE user SET password_algo = {}, password_iterations = {}, "
+        "password_salt = {}, password_hash = {} WHERE id = {}",
+        SqlQuote(algorithm), iterations, SqlQuote(salt), SqlQuote(hash),
+        user_id);
 }
 
 inline std::string SelectById(int64_t user_id) {

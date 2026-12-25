@@ -183,6 +183,8 @@ Config LoadConfig(const std::string& path) {
             cfg.handler_threads = as_int(cfg.handler_threads);
         else if (key == "compute_threads")
             cfg.compute_threads = as_int(cfg.compute_threads);
+        else if (key == "password_hash_algorithm")
+            cfg.password_hash_algorithm = value;
         else if (key == "password_pbkdf2_iterations")
             cfg.password_pbkdf2_iterations =
                 as_int(cfg.password_pbkdf2_iterations);

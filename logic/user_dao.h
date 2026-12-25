@@ -22,16 +22,19 @@ class UserDao {
     using UpdateDone = std::function<void(bool ok, std::string err)>;
 
     void CreateUser(SeriesWork* cur, const std::string& account,
-                    const std::string& name, const std::string& password,
-                    CreateDone cb);
+                    const std::string& name, const std::string& algorithm,
+                    int iterations, const std::string& salt,
+                    const std::string& password_hash, CreateDone cb);
 
     void GetUserByAccount(SeriesWork* cur, const std::string& account, UserDone cb);
     void GetUserById(SeriesWork* cur, int64_t user_id, UserDone cb);
     // 批量取 id → name。
     void GetUserNamesByIds(SeriesWork* cur, std::vector<int64_t> ids,
                            NamesDone cb);
-    // 登录时平滑升级口令哈希。
+    // 登录时平滑升级口令哈希（算法 / 迭代次数 / 盐 / 哈希分列存储）。
     void UpdatePasswordHash(SeriesWork* cur, int64_t user_id,
+                            const std::string& algorithm, int iterations,
+                            const std::string& salt,
                             const std::string& password_hash, UpdateDone cb);
 
    private:

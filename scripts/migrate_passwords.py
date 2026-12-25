@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""口令哈希迁移：旧 32 位 MD5 → PBKDF2-HMAC-SHA256，并确保管理员账号入库。
+"""口令哈希迁移脚本。
 
-- 旧行（32 位 hex）就地替换为 `pbkdf2_sha256$iter$salt_hex$hash_hex`：
-  以旧 MD5 值作为 PBKDF2 输入口令，客户端仍提交 MD5，无需用户改密。
-- 已是 PBKDF2 但迭代次数低于目标的旧行无法离线重算（不知道输入口令），
-  保留给登录成功时的懒升级。
-- 默认确保 `admin` 账号存在（密码默认 123456，可用 --admin-password 指定）。
-- 仅依赖 Python 标准库与系统 `mysql` 客户端；可用 --dry-run 只统计不改库。
+目标表结构：user.password_algo / password_iterations / password_salt / password_hash
+四个字段分列存储：
 
-用法：
-  python3 scripts/migrate_passwords.py --mysql-password admin123
-  python3 scripts/migrate_passwords.py --mysql-password admin123 --dry-run
+- password_algo：算法标识（pbkdf2_sha256 / pbkdf2_sha512）
+- password_iterations：统一迭代次数
+- password_salt：每用户唯一的 16 字节随机盐（32 位 hex）
+- password_hash：派生哈希（hex，sha256=64 位 / sha512=128 位）
+
+迁移动作：
+  1. 自动补齐缺失的三列（兼容旧库）；
+  2. 旧的 `algo$iter$salt$hash` 组合串拆成四列（无需重新哈希）；
+  3. 旧 32 位 MD5 行以旧 MD5 作为输入口令重新慢哈希，写入四列；
+  4. 已是四列格式但算法/迭代次数旧于当前目标的行无法离线重算，留待登录懒升级；
+  5. 默认确保管理员账号 `admin` 入库（可用 --admin-password 指定）。
+仅依赖 Python 标准库与系统 `mysql` 客户端；--dry-run 只统计不改库。
 """
 from __future__ import annotations
 
@@ -24,30 +29,62 @@ import sys
 from concurrent.futures import ProcessPoolExecutor
 
 LEGACY_RE = re.compile(r"^[0-9a-fA-F]{32}$")
-PBKDF2_RE = re.compile(
-    r"^pbkdf2_sha256\$(\d+)\$([0-9a-fA-F]{32})\$([0-9a-fA-F]{64})$"
-)
+HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+ALGORITHMS = {"pbkdf2_sha256": 64, "pbkdf2_sha512": 128}
 
 
 def sql_quote(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
 
 
-def pbkdf2_md5_password(md5_hex: str, iterations: int) -> str:
+def valid_fields(algo: str, iterations: int, salt: str, hashed: str) -> bool:
+    expected = ALGORITHMS.get(algo)
+    if expected is None:
+        return False
+    if iterations <= 0:
+        return False
+    if len(salt) != 32 or not HEX_RE.match(salt):
+        return False
+    if len(hashed) != expected or not HEX_RE.match(hashed):
+        return False
+    return True
+
+
+def split_combined(encoded: str):
+    parts = encoded.split("$")
+    if len(parts) != 4:
+        return None
+    algo, iter_text, salt, hashed = parts
+    if not iter_text.isdigit():
+        return None
+    iterations = int(iter_text)
+    if not valid_fields(algo, iterations, salt, hashed):
+        return None
+    return (algo, iterations, salt.lower(), hashed.lower())
+
+
+def pbkdf2_md5_fields(
+    md5_hex: str, iterations: int, algorithm: str = "pbkdf2_sha256"
+) -> tuple[str, int, str, str]:
+    digest = "sha512" if algorithm.endswith("512") else "sha256"
+    dklen = 64 if digest == "sha512" else 32
     salt = secrets.token_bytes(16)
     dk = hashlib.pbkdf2_hmac(
-        "sha256", md5_hex.encode("ascii"), salt, iterations, dklen=32
+        digest, md5_hex.encode("ascii"), salt, iterations, dklen=dklen
     )
-    return f"pbkdf2_sha256${iterations}${salt.hex()}${dk.hex()}"
+    return (algorithm, iterations, salt.hex(), dk.hex())
 
 
 def md5_hex(text: str) -> str:
     return hashlib.md5(text.encode("utf-8")).hexdigest()
 
 
-def _migrate_one(item: tuple[int, str, str, int]) -> tuple[int, str, str]:
-    user_id, legacy_hex, account, iterations = item
-    return (user_id, pbkdf2_md5_password(legacy_hex, iterations), account)
+def _migrate_one(
+    item: tuple[int, str, str, int, str]
+) -> tuple[int, str, int, str, str]:
+    user_id, legacy_hex, _account, iterations, algorithm = item
+    algo, it, salt, hashed = pbkdf2_md5_fields(legacy_hex, iterations, algorithm)
+    return (user_id, algo, it, salt, hashed)
 
 
 class Mysql:
@@ -79,6 +116,21 @@ class Mysql:
         return proc.stdout
 
 
+def ensure_columns(mysql: Mysql, dry_run: bool) -> None:
+    have = mysql.run("SHOW COLUMNS FROM user LIKE 'password_salt'").strip()
+    if have:
+        return
+    print("adding user password_algo / password_iterations / password_salt columns")
+    if dry_run:
+        return
+    mysql.run(
+        "ALTER TABLE user "
+        "ADD COLUMN password_algo VARCHAR(32) NOT NULL DEFAULT 'pbkdf2_sha256' AFTER name, "
+        "ADD COLUMN password_iterations INT NOT NULL DEFAULT 100000 AFTER password_algo, "
+        "ADD COLUMN password_salt VARCHAR(64) NOT NULL DEFAULT '' AFTER password_iterations"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mysql-host", default="127.0.0.1")
@@ -90,6 +142,11 @@ def main() -> int:
     parser.add_argument("--mysql-db", default="zvcast")
     parser.add_argument("--mysql-bin", default="mysql")
     parser.add_argument("--iterations", type=int, default=100000)
+    parser.add_argument(
+        "--algorithm",
+        choices=list(ALGORITHMS.keys()),
+        default="pbkdf2_sha256",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--skip-admin", action="store_true")
@@ -104,56 +161,81 @@ def main() -> int:
 
     mysql = Mysql(args)
     try:
+        ensure_columns(mysql, args.dry_run)
         rows_text = mysql.run(
-            "SELECT id, account, password_hash FROM user ORDER BY id"
+            "SELECT id, account, password_algo, password_iterations, "
+            "password_salt, password_hash FROM user ORDER BY id"
         )
     except RuntimeError as exc:
         print(f"query user failed: {exc}", file=sys.stderr)
         return 1
 
-    rows: list[tuple[int, str, str]] = []
+    rows: list[tuple[int, str, str, int, str, str]] = []
     for line in rows_text.splitlines():
         parts = line.split("\t")
-        if len(parts) < 3:
+        if len(parts) < 6:
             continue
-        rows.append((int(parts[0]), parts[1], parts[2]))
+        rows.append(
+            (
+                int(parts[0]),
+                parts[1],
+                parts[2],
+                int(parts[3]) if parts[3].lstrip("-").isdigit() else 0,
+                parts[4],
+                parts[5],
+            )
+        )
 
     stats = {
         "total": len(rows),
         "pbkdf2_current": 0,
-        "pbkdf2_old_iter": 0,
+        "pbkdf2_login_upgrade": 0,
+        "combined_to_split": 0,
         "legacy_to_migrate": 0,
         "other": 0,
-        "migrated": 0,
     }
+    updates: list[tuple[int, str, int, str, str]] = []  # id, algo, iter, salt, hash
     legacy_rows: list[tuple[int, str, str]] = []
     accounts: set[str] = set()
-    for user_id, account, stored in rows:
+    for user_id, account, algo, iterations, salt, hashed in rows:
         accounts.add(account.lower())
-        m = PBKDF2_RE.match(stored)
-        if m:
-            if int(m.group(1)) >= args.iterations:
-                stats["pbkdf2_current"] += 1
+        if salt:
+            if valid_fields(algo, iterations, salt, hashed):
+                if algo == args.algorithm and iterations >= args.iterations:
+                    stats["pbkdf2_current"] += 1
+                else:
+                    stats["pbkdf2_login_upgrade"] += 1
             else:
-                stats["pbkdf2_old_iter"] += 1
-        elif LEGACY_RE.match(stored):
+                stats["other"] += 1
+            continue
+        if "$" in hashed:
+            parsed = split_combined(hashed)
+            if parsed:
+                p_algo, p_iter, p_salt, p_hash = parsed
+                updates.append((user_id, p_algo, p_iter, p_salt, p_hash))
+                stats["combined_to_split"] += 1
+            else:
+                stats["other"] += 1
+        elif LEGACY_RE.match(hashed):
+            legacy_rows.append((user_id, hashed.lower(), account))
             stats["legacy_to_migrate"] += 1
-            legacy_rows.append((user_id, stored.lower(), account))
         else:
             stats["other"] += 1
 
-    updates: list[tuple[int, str, str]] = []
     if legacy_rows:
         jobs = [
-            (row[0], row[1], row[2], args.iterations) for row in legacy_rows
+            (row[0], row[1], row[2], args.iterations, args.algorithm)
+            for row in legacy_rows
         ]
         with ProcessPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-            updates = list(pool.map(_migrate_one, jobs, chunksize=32))
+            updates.extend(pool.map(_migrate_one, jobs, chunksize=32))
 
     print(f"user rows: {stats['total']}")
-    print(f"  pbkdf2 >= {args.iterations} iter: {stats['pbkdf2_current']}")
-    print(f"  pbkdf2 <  {args.iterations} iter (login lazy upgrade): {stats['pbkdf2_old_iter']}")
-    print(f"  legacy 32-hex to migrate: {stats['legacy_to_migrate']}")
+    print(f"  target algorithm: {args.algorithm}")
+    print(f"  current ({args.algorithm}, >= {args.iterations} iter): {stats['pbkdf2_current']}")
+    print(f"  stored old algo/iter (login lazy upgrade): {stats['pbkdf2_login_upgrade']}")
+    print(f"  combined algo$iter$salt$hash to split: {stats['combined_to_split']}")
+    print(f"  legacy 32-hex to hash: {stats['legacy_to_migrate']}")
     print(f"  other/malformed (left untouched): {stats['other']}")
 
     admin_missing = (not args.skip_admin) and (
@@ -161,7 +243,7 @@ def main() -> int:
     )
 
     if args.dry_run:
-        print(f"dry-run: would migrate {len(updates)} legacy rows")
+        print(f"dry-run: would update {len(updates)} rows")
         if admin_missing:
             print(f"dry-run: would insert admin account '{args.admin_account}'")
         return 0
@@ -171,22 +253,27 @@ def main() -> int:
             batch_size = 200
             for offset in range(0, len(updates), batch_size):
                 statements = []
-                for user_id, encoded, account in updates[offset:offset + batch_size]:
-                    if "$" not in encoded:
-                        raise RuntimeError("invalid encoded hash")
+                for user_id, algo, iterations, salt, hashed in updates[offset:offset + batch_size]:
                     statements.append(
-                        f"UPDATE user SET password_hash={sql_quote(encoded)} "
+                        "UPDATE user SET "
+                        f"password_algo={sql_quote(algo)}, "
+                        f"password_iterations={iterations}, "
+                        f"password_salt={sql_quote(salt)}, "
+                        f"password_hash={sql_quote(hashed)} "
                         f"WHERE id={user_id};"
                     )
                 mysql.run("\n".join(statements))
-            stats["migrated"] = len(updates)
-            print(f"migrated {stats['migrated']} legacy rows")
+            print(f"updated {len(updates)} rows")
         if admin_missing:
-            admin_hash = pbkdf2_md5_password(md5_hex(args.admin_password), args.iterations)
+            algo, iterations, salt, hashed = pbkdf2_md5_fields(
+                md5_hex(args.admin_password), args.iterations, args.algorithm
+            )
             mysql.run(
-                "INSERT IGNORE INTO user(account, name, password_hash) VALUES "
+                "INSERT IGNORE INTO user(account, name, password_algo, "
+                "password_iterations, password_salt, password_hash) VALUES "
                 f"({sql_quote(args.admin_account)}, {sql_quote(args.admin_name)}, "
-                f"{sql_quote(admin_hash)});"
+                f"{sql_quote(algo)}, {iterations}, {sql_quote(salt)}, "
+                f"{sql_quote(hashed)});"
             )
             print(
                 f"inserted admin account '{args.admin_account}' "
@@ -201,8 +288,10 @@ def main() -> int:
     try:
         remaining = int(
             mysql.run(
-                "SELECT COUNT(*) FROM user "
-                "WHERE password_hash REGEXP '^[0-9a-fA-F]{32}$'"
+                "SELECT COUNT(*) FROM user WHERE "
+                "password_salt = '' OR password_algo = '' OR "
+                "password_iterations <= 0 OR password_hash LIKE '%$%' OR "
+                "password_hash REGEXP '^[0-9a-fA-F]{32}$'"
             ).strip()
         )
         total = int(mysql.run("SELECT COUNT(*) FROM user").strip())
@@ -210,9 +299,12 @@ def main() -> int:
         print(f"verify query failed: {exc}", file=sys.stderr)
         return 1
 
-    print(f"verify: remaining legacy 32-hex rows = {remaining} (total users={total})")
+    print(
+        f"verify: remaining incomplete/legacy rows = {remaining} "
+        f"(total users={total})"
+    )
     if remaining > 0:
-        print("legacy hashes still present", file=sys.stderr)
+        print("legacy/incomplete password rows still present", file=sys.stderr)
         return 1
     return 0
 

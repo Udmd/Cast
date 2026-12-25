@@ -160,6 +160,8 @@ HttpApiServer::HttpApiServer(uint16_t port, Deps deps, const Config& config)
     : deps_(deps),
       sync_max_messages_(config.sync_max_messages > 0 ? config.sync_max_messages : 100),
       group_max_members_(config.group_max_members > 0 ? config.group_max_members : 500),
+      password_algorithm_(
+          NormalizePasswordAlgorithm(config.password_hash_algorithm)),
       password_iterations_(config.password_pbkdf2_iterations > 0
                                ? config.password_pbkdf2_iterations
                                : kDefaultPbkdf2Iterations),
@@ -177,12 +179,18 @@ HttpApiServer::HttpApiServer(uint16_t port, Deps deps, const Config& config)
                      config.rate_limit_rules);
         }
     }
-    // 启动时生成一次占位哈希：账号不存在时走同样的 PBKDF2 校验路径，
+    if (password_algorithm_.empty()) {
+        LOG_WARN("unsupported password_hash_algorithm '{}', fallback to {}",
+                 config.password_hash_algorithm, kDefaultPasswordAlgorithm);
+        password_algorithm_ = kDefaultPasswordAlgorithm;
+    }
+    // 启动时生成一次占位哈希：账号不存在时走同样的慢哈希校验路径，
     // 使“账号不存在”和“密码错误”的响应耗时分布一致。
     std::string dummy_err;
-    dummy_password_hash_ =
-        HashPassword("zvcast-dummy-password-for-timing", password_iterations_,
-                     &dummy_err);
+    dummy_password_hash_ = HashPassword(
+        "zvcast-dummy-password-for-timing",
+        PasswordHashPolicy{password_algorithm_, password_iterations_},
+        &dummy_err);
     if (dummy_password_hash_.empty()) {
         LOG_WARN("generate dummy password hash failed: {}", dummy_err);
     }

@@ -79,7 +79,9 @@ struct Config {
     std::string send_rate_per_room{"100/s"}; // 每会话/房间发言速率
 
     // ---- 密码存储 ----
-    // 服务端 PBKDF2-HMAC-SHA256 迭代次数（登录/注册在 WFGoTask 计算队列执行）。
+    // 服务端口令慢哈希策略：算法标识 + 统一迭代次数（登录/注册在 WFGoTask 执行）。
+    // 算法支持 pbkdf2_sha256 / pbkdf2_sha512；存储格式 algo$iter$salt$hash。
+    std::string password_hash_algorithm{"pbkdf2_sha256"};
     int password_pbkdf2_iterations{100000};
 
     // ---- workflow 全局线程 ----

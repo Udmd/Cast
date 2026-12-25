@@ -15,13 +15,57 @@
 namespace zvcast {
 namespace {
 
-constexpr const char* kAlgorithm = "pbkdf2_sha256";
 constexpr int kMaxPbkdf2Iterations = 100000000;
+
+std::string_view TrimView(std::string_view s) {
+    size_t b = 0;
+    while (b < s.size() &&
+           (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) {
+        ++b;
+    }
+    size_t e = s.size();
+    while (e > b &&
+           (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' ||
+            s[e - 1] == '\n')) {
+        --e;
+    }
+    return s.substr(b, e - b);
+}
+
+std::string LowerAscii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+struct AlgorithmSpec {
+    const char* name;
+    const EVP_MD* (*digest)();
+    int hash_bytes;
+};
+
+// 用函数返回静态 spec，避免对临时对象取地址。
+const AlgorithmSpec* ResolveAlgorithm(std::string_view canonical) {
+    static constexpr AlgorithmSpec kSha256{"pbkdf2_sha256", &EVP_sha256, 32};
+    static constexpr AlgorithmSpec kSha512{"pbkdf2_sha512", &EVP_sha512, 64};
+    if (canonical == kSha256.name) return &kSha256;
+    if (canonical == kSha512.name) return &kSha512;
+    return nullptr;
+}
 
 int NormalizeIterations(int iterations) {
     if (iterations <= 0) return kDefaultPbkdf2Iterations;
     if (iterations > kMaxPbkdf2Iterations) return kMaxPbkdf2Iterations;
     return iterations;
+}
+
+PasswordHashPolicy NormalizePolicy(const PasswordHashPolicy& policy) {
+    PasswordHashPolicy out;
+    out.algorithm = NormalizePasswordAlgorithm(policy.algorithm);
+    if (out.algorithm.empty()) out.algorithm = kDefaultPasswordAlgorithm;
+    out.iterations = NormalizeIterations(policy.iterations);
+    return out;
 }
 
 std::string HexEncode(const unsigned char* data, size_t len) {
@@ -57,21 +101,25 @@ bool HexDecode(std::string_view hex, std::vector<unsigned char>* out) {
 
 bool DerivePbkdf2(std::string_view password,
                   const std::vector<unsigned char>& salt, int iterations,
+                  const AlgorithmSpec& algorithm,
                   std::vector<unsigned char>* out) {
     if (!out) return false;
-    out->assign(kPbkdf2HashBytes, 0);
+    out->assign(static_cast<size_t>(algorithm.hash_bytes), 0);
     const int rc = PKCS5_PBKDF2_HMAC(
         password.data(), static_cast<int>(password.size()), salt.data(),
-        static_cast<int>(salt.size()), iterations, EVP_sha256(),
-        kPbkdf2HashBytes, out->data());
+        static_cast<int>(salt.size()), iterations, algorithm.digest(),
+        algorithm.hash_bytes, out->data());
     return rc == 1;
 }
 
-// 占位计算：结果丢弃，只为让失败路径与正常校验耗时接近。
-void BurnEquivalentWork(std::string_view password, int iterations) {
+// 占位计算：按当前策略丢弃结果，只为让失败路径与正常校验耗时接近。
+void BurnEquivalentWork(std::string_view password,
+                        const PasswordHashPolicy& policy) {
+    const AlgorithmSpec* spec = ResolveAlgorithm(policy.algorithm);
+    if (!spec) spec = ResolveAlgorithm(kDefaultPasswordAlgorithm);
     std::vector<unsigned char> salt(kPbkdf2SaltBytes, 0);
     std::vector<unsigned char> out;
-    (void)DerivePbkdf2(password, salt, NormalizeIterations(iterations), &out);
+    (void)DerivePbkdf2(password, salt, policy.iterations, *spec, &out);
 }
 
 bool ConstantTimeEqual(const std::vector<unsigned char>& a,
@@ -85,38 +133,69 @@ bool ConstantTimeEqualString(const std::string& a, const std::string& b) {
     return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
 }
 
-std::string LowerAscii(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return s;
+}  // namespace
+
+std::string NormalizePasswordAlgorithm(std::string_view algorithm) {
+    std::string s = LowerAscii(std::string(TrimView(algorithm)));
+    std::replace(s.begin(), s.end(), '-', '_');
+    if (s == "pbkdf2_sha256" || s == "pbkdf2_hmac_sha256" ||
+        s == "pbkdf2_hmac_sha_256") {
+        return "pbkdf2_sha256";
+    }
+    if (s == "pbkdf2_sha512" || s == "pbkdf2_hmac_sha512" ||
+        s == "pbkdf2_hmac_sha_512") {
+        return "pbkdf2_sha512";
+    }
+    return {};
 }
 
-struct ParsedHash {
-    int iterations{0};
-    std::vector<unsigned char> salt;
+std::string HashPassword(const std::string& password,
+                         const PasswordHashPolicy& requested_policy,
+                         std::string* error) {
+    const PasswordHashPolicy policy = NormalizePolicy(requested_policy);
+    const AlgorithmSpec* spec = ResolveAlgorithm(policy.algorithm);
+    if (!spec) {
+        if (error) *error = "unsupported password algorithm";
+        return {};
+    }
+    std::vector<unsigned char> salt(kPbkdf2SaltBytes, 0);
+    if (RAND_bytes(salt.data(), static_cast<int>(salt.size())) != 1) {
+        if (error) *error = "generate random salt failed";
+        return {};
+    }
     std::vector<unsigned char> hash;
-};
+    if (!DerivePbkdf2(password, salt, policy.iterations, *spec, &hash)) {
+        if (error) *error = "pbkdf2 derive failed";
+        return {};
+    }
+    return std::string(spec->name) + "$" + std::to_string(policy.iterations) +
+           "$" + HexEncode(salt.data(), salt.size()) + "$" +
+           HexEncode(hash.data(), hash.size());
+}
 
-bool ParsePbkdf2Hash(const std::string& stored, ParsedHash* parsed) {
-    if (!parsed) return false;
+ParsedPasswordHash ParsePasswordHash(const std::string& stored) {
+    ParsedPasswordHash parsed;
     const size_t p1 = stored.find('$');
-    if (p1 == std::string::npos) return false;
+    if (p1 == std::string::npos) return parsed;
     const size_t p2 = stored.find('$', p1 + 1);
-    if (p2 == std::string::npos) return false;
+    if (p2 == std::string::npos) return parsed;
     const size_t p3 = stored.find('$', p2 + 1);
-    if (p3 == std::string::npos) return false;
-    if (stored.find('$', p3 + 1) != std::string::npos) return false;
-    if (stored.compare(0, p1, kAlgorithm) != 0) return false;
+    if (p3 == std::string::npos) return parsed;
+    if (stored.find('$', p3 + 1) != std::string::npos) return parsed;
+
+    const std::string algorithm =
+        NormalizePasswordAlgorithm(stored.substr(0, p1));
+    const AlgorithmSpec* spec = ResolveAlgorithm(algorithm);
+    if (!spec) return parsed;
 
     const std::string_view iter_text(stored.data() + p1 + 1, p2 - p1 - 1);
     int iterations = 0;
-    if (iter_text.empty()) return false;
+    if (iter_text.empty()) return parsed;
     const auto [ptr, ec] = std::from_chars(
         iter_text.data(), iter_text.data() + iter_text.size(), iterations);
     if (ec != std::errc() || ptr != iter_text.data() + iter_text.size() ||
         iterations <= 0 || iterations > kMaxPbkdf2Iterations) {
-        return false;
+        return parsed;
     }
 
     const std::string_view salt_hex(stored.data() + p2 + 1, p3 - p2 - 1);
@@ -126,36 +205,18 @@ bool ParsePbkdf2Hash(const std::string& stored, ParsedHash* parsed) {
     std::vector<unsigned char> hash;
     if (!HexDecode(salt_hex, &salt) ||
         static_cast<int>(salt.size()) != kPbkdf2SaltBytes) {
-        return false;
+        return parsed;
     }
     if (!HexDecode(hash_hex, &hash) ||
-        static_cast<int>(hash.size()) != kPbkdf2HashBytes) {
-        return false;
+        static_cast<int>(hash.size()) != spec->hash_bytes) {
+        return parsed;
     }
-    parsed->iterations = iterations;
-    parsed->salt = std::move(salt);
-    parsed->hash = std::move(hash);
-    return true;
-}
-
-}  // namespace
-
-std::string HashPassword(const std::string& password, int iterations,
-                         std::string* error) {
-    const int iter = NormalizeIterations(iterations);
-    std::vector<unsigned char> salt(kPbkdf2SaltBytes, 0);
-    if (RAND_bytes(salt.data(), static_cast<int>(salt.size())) != 1) {
-        if (error) *error = "generate random salt failed";
-        return {};
-    }
-    std::vector<unsigned char> hash;
-    if (!DerivePbkdf2(password, salt, iter, &hash)) {
-        if (error) *error = "pbkdf2 derive failed";
-        return {};
-    }
-    return std::string(kAlgorithm) + "$" + std::to_string(iter) + "$" +
-           HexEncode(salt.data(), salt.size()) + "$" +
-           HexEncode(hash.data(), hash.size());
+    parsed.algorithm = spec->name;
+    parsed.iterations = iterations;
+    parsed.salt_hex = std::string(salt_hex);
+    parsed.hash_hex = std::string(hash_hex);
+    parsed.ok = true;
+    return parsed;
 }
 
 bool IsLegacyPasswordHash(const std::string& stored) {
@@ -167,14 +228,13 @@ bool IsLegacyPasswordHash(const std::string& stored) {
 }
 
 bool IsPbkdf2PasswordHash(const std::string& stored) {
-    ParsedHash parsed;
-    return ParsePbkdf2Hash(stored, &parsed);
+    return ParsePasswordHash(stored).ok;
 }
 
 PasswordVerification VerifyPassword(const std::string& password,
                                     const std::string& stored,
-                                    int current_iterations) {
-    const int current_iter = NormalizeIterations(current_iterations);
+                                    const PasswordHashPolicy& requested_policy) {
+    const PasswordHashPolicy current = NormalizePolicy(requested_policy);
     PasswordVerification result;
 
     if (IsLegacyPasswordHash(stored)) {
@@ -183,7 +243,7 @@ PasswordVerification VerifyPassword(const std::string& password,
         if (ConstantTimeEqualString(expected, provided)) {
             result.valid = true;
             std::string hash_error;
-            result.upgraded_hash = HashPassword(password, current_iter, &hash_error);
+            result.upgraded_hash = HashPassword(password, current, &hash_error);
             if (!result.upgraded_hash.empty()) {
                 result.needs_upgrade = true;
             } else {
@@ -192,29 +252,43 @@ PasswordVerification VerifyPassword(const std::string& password,
             }
             return result;
         }
-        BurnEquivalentWork(password, current_iter);
+        BurnEquivalentWork(password, current);
         return result;
     }
 
-    ParsedHash parsed;
-    if (!ParsePbkdf2Hash(stored, &parsed)) {
-        BurnEquivalentWork(password, current_iter);
+    const ParsedPasswordHash parsed = ParsePasswordHash(stored);
+    if (!parsed.ok) {
+        BurnEquivalentWork(password, current);
         return result;
     }
-
+    const AlgorithmSpec* stored_spec = ResolveAlgorithm(parsed.algorithm);
+    if (!stored_spec) {
+        BurnEquivalentWork(password, current);
+        return result;
+    }
+    std::vector<unsigned char> salt;
+    std::vector<unsigned char> expected;
+    if (!HexDecode(parsed.salt_hex, &salt) ||
+        !HexDecode(parsed.hash_hex, &expected)) {
+        BurnEquivalentWork(password, current);
+        return result;
+    }
     std::vector<unsigned char> derived;
-    if (!DerivePbkdf2(password, parsed.salt, parsed.iterations, &derived)) {
+    if (!DerivePbkdf2(password, salt, parsed.iterations, *stored_spec,
+                      &derived)) {
         result.error = "pbkdf2 derive failed";
         return result;
     }
-    if (!ConstantTimeEqual(derived, parsed.hash)) {
+    if (!ConstantTimeEqual(derived, expected)) {
         return result;
     }
 
     result.valid = true;
-    if (current_iter > parsed.iterations) {
+    const bool algo_changed = parsed.algorithm != current.algorithm;
+    const bool iter_needs_upgrade = current.iterations > parsed.iterations;
+    if (algo_changed || iter_needs_upgrade) {
         std::string hash_error;
-        result.upgraded_hash = HashPassword(password, current_iter, &hash_error);
+        result.upgraded_hash = HashPassword(password, current, &hash_error);
         if (!result.upgraded_hash.empty()) {
             result.needs_upgrade = true;
         } else {

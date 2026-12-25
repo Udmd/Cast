@@ -21,7 +21,7 @@ struct PasswordHashOutcome {
 };
 
 inline co::Task<PasswordHashOutcome> HashPasswordOnCompute(
-    SeriesWork* series, std::string password, int iterations) {
+    SeriesWork* series, std::string password, PasswordHashPolicy policy) {
     PasswordHashOutcome missing_series;
     if (!series) {
         missing_series.error = "missing request series";
@@ -31,9 +31,9 @@ inline co::Task<PasswordHashOutcome> HashPasswordOnCompute(
     auto outcome = co_await co::Await<PasswordHashOutcome>([&](auto done) {
         WFGoTask* task = WFTaskFactory::create_go_task(
             "zvcast_password",
-            [state, password = std::move(password), iterations]() {
+            [state, password = std::move(password), policy]() {
                 std::string error;
-                std::string hash = HashPassword(password, iterations, &error);
+                std::string hash = HashPassword(password, policy, &error);
                 if (hash.empty()) {
                     state->ok = false;
                     state->error =
@@ -53,7 +53,7 @@ inline co::Task<PasswordHashOutcome> HashPasswordOnCompute(
 
 inline co::Task<PasswordVerification> VerifyPasswordOnCompute(
     SeriesWork* series, std::string password, std::string stored_hash,
-    int iterations) {
+    PasswordHashPolicy policy) {
     PasswordVerification missing_series;
     if (!series) {
         missing_series.error = "missing request series";
@@ -64,8 +64,8 @@ inline co::Task<PasswordVerification> VerifyPasswordOnCompute(
         WFGoTask* task = WFTaskFactory::create_go_task(
             "zvcast_password",
             [state, password = std::move(password),
-             stored_hash = std::move(stored_hash), iterations]() {
-                *state = VerifyPassword(password, stored_hash, iterations);
+             stored_hash = std::move(stored_hash), policy]() {
+                *state = VerifyPassword(password, stored_hash, policy);
             });
         task->set_callback([state, done](WFGoTask*) mutable {
             done(*state);

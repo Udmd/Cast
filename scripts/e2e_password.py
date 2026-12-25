@@ -2,8 +2,9 @@
 """密码存储升级端到端验证（仅标准库 + 系统 mysql 客户端）。
 
 覆盖：
-  1. 注册后库中存 `pbkdf2_sha256$iter$salt$hash`，不再是 32 位 MD5；
-  2. 旧 32 位 hex 用户登录成功后就地升级为新格式（懒迁移），再次登录仍通过；
+  1. 注册后库中 password_algo / password_iterations / password_salt / password_hash
+     四列分别存储算法、统一迭代次数、每用户唯一随机盐、派生哈希；
+  2. 旧 32 位 hex 用户登录成功后就地升级为四列格式（懒迁移），再次登录仍通过；
   3. 迭代次数调高后，登录成功时自动升级到当前配置的迭代次数；
   4. 不存在账号与错误密码返回完全相同的 401 + 提示，并输出耗时分布统计；
   5. 管理员账号已入库（admin），正常登录并写入 Redis admin:<uid> 标记。
@@ -26,8 +27,10 @@ import time
 from zvclient import Check, Http, bearer, MD5_123456, redis_cmd
 
 PBKDF2_RE = re.compile(
-    r"^pbkdf2_sha256\$(\d+)\$([0-9a-f]{32})\$([0-9a-f]{64})$"
+    r"^pbkdf2_sha(?:256|512)\$(\d+)\$([0-9a-f]{32})\$([0-9a-f]{64,128})$"
 )
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 class Mysql:
@@ -59,11 +62,22 @@ def sql_quote(s: str) -> str:
     return "'" + s.replace("\\", "\\\\").replace("'", "''") + "'"
 
 
-def password_hash_of(db: Mysql, account: str) -> str:
+def password_fields(db: Mysql, account: str) -> dict:
     out = db.run(
-        f"SELECT password_hash FROM user WHERE account={sql_quote(account)} LIMIT 1"
+        "SELECT password_algo, password_iterations, password_salt, password_hash "
+        f"FROM user WHERE account={sql_quote(account)} LIMIT 1"
     ).strip()
-    return out.split("\t")[0] if out else ""
+    if not out:
+        return {"algo": "", "iterations": 0, "salt": "", "hash": ""}
+    parts = out.split("\t")
+    while len(parts) < 4:
+        parts.append("")
+    return {
+        "algo": parts[0],
+        "iterations": int(parts[1]) if parts[1].isdigit() else 0,
+        "salt": parts[2],
+        "hash": parts[3],
+    }
 
 
 def post_login(http: Http, account: str, password: str):
@@ -134,12 +148,23 @@ def main() -> int:
         {"account": account, "password": MD5_123456, "name": "PW"},
     )
     check.ok("register ok", st == 200 and (body or {}).get("code") == 0, body)
-    stored = password_hash_of(db, account)
-    m = PBKDF2_RE.match(stored)
+    fields = password_fields(db, account)
+    alice_fields = password_fields(db, "alice")
     check.ok(
-        "registered password stored as pbkdf2_sha256$iter$salt$hash",
-        m is not None and int(m.group(1)) == args.iterations,
-        stored,
+        "registered password stored in separate algo/iter/salt/hash columns",
+        fields["algo"] == "pbkdf2_sha256"
+        and fields["iterations"] == args.iterations
+        and HEX32_RE.match(fields["salt"]) is not None
+        and HEX64_RE.match(fields["hash"]) is not None
+        and "$" not in fields["hash"],
+        fields,
+    )
+    check.ok(
+        "each account has a unique random salt",
+        bool(fields["salt"])
+        and bool(alice_fields["salt"])
+        and fields["salt"] != alice_fields["salt"],
+        (fields["salt"], alice_fields["salt"]),
     )
     st, body = http.post(
         "/api/login", {"account": account, "password": MD5_123456}
@@ -154,16 +179,19 @@ def main() -> int:
     )
     check.ok(
         "legacy row seeded",
-        password_hash_of(db, legacy_account) == MD5_123456,
-        password_hash_of(db, legacy_account),
+        password_fields(db, legacy_account)["hash"] == MD5_123456
+        and password_fields(db, legacy_account)["salt"] == "",
+        password_fields(db, legacy_account),
     )
     st, body, _ = post_login(http, legacy_account, MD5_123456)
     check.ok("legacy user login ok", st == 200 and (body or {}).get("code") == 0, body)
-    migrated = password_hash_of(db, legacy_account)
-    m = PBKDF2_RE.match(migrated)
+    migrated = password_fields(db, legacy_account)
     check.ok(
-        "legacy row upgraded to pbkdf2 after login",
-        m is not None and int(m.group(1)) == args.iterations,
+        "legacy row upgraded to separate columns after login",
+        migrated["algo"] == "pbkdf2_sha256"
+        and migrated["iterations"] == args.iterations
+        and HEX32_RE.match(migrated["salt"]) is not None
+        and HEX64_RE.match(migrated["hash"]) is not None,
         migrated,
     )
     st, body, _ = post_login(http, legacy_account, MD5_123456)
@@ -177,19 +205,26 @@ def main() -> int:
     dk = hashlib.pbkdf2_hmac(
         "sha256", MD5_123456.encode(), salt, low_iter, dklen=32
     )
-    low_hash = f"pbkdf2_sha256${low_iter}${salt.hex()}${dk.hex()}"
     db.run(
-        f"UPDATE user SET password_hash={sql_quote(low_hash)} "
+        "UPDATE user SET password_algo='pbkdf2_sha256', "
+        f"password_iterations={low_iter}, "
+        f"password_salt={sql_quote(salt.hex())}, "
+        f"password_hash={sql_quote(dk.hex())} "
         f"WHERE account={sql_quote(account)}"
     )
-    check.ok("lower-iteration hash seeded", password_hash_of(db, account) == low_hash)
+    check.ok(
+        "lower-iteration fields seeded",
+        password_fields(db, account)["iterations"] == low_iter,
+        password_fields(db, account),
+    )
     st, body, _ = post_login(http, account, MD5_123456)
     check.ok("lower-iteration login ok", st == 200 and (body or {}).get("code") == 0, body)
-    upgraded = password_hash_of(db, account)
-    m = PBKDF2_RE.match(upgraded)
+    upgraded = password_fields(db, account)
     check.ok(
         "lower-iteration hash upgraded on login",
-        m is not None and int(m.group(1)) == args.iterations,
+        upgraded["iterations"] == args.iterations
+        and HEX64_RE.match(upgraded["hash"]) is not None
+        and upgraded["salt"] != salt.hex(),
         upgraded,
     )
 
@@ -258,11 +293,14 @@ def main() -> int:
 
     # ---- 5. 管理员入库并登录 ----
     clear_login_guards(args)
-    admin_hash = password_hash_of(db, args.admin_account)
+    admin_fields = password_fields(db, args.admin_account)
     check.ok(
-        "admin account exists with pbkdf2 hash",
-        PBKDF2_RE.match(admin_hash) is not None,
-        admin_hash,
+        "admin account exists with separate algo/iter/salt/hash columns",
+        admin_fields["algo"] == "pbkdf2_sha256"
+        and admin_fields["iterations"] == args.iterations
+        and HEX32_RE.match(admin_fields["salt"]) is not None
+        and HEX64_RE.match(admin_fields["hash"]) is not None,
+        admin_fields,
     )
     st, body = http.post(
         "/api/login",
@@ -299,12 +337,14 @@ def main() -> int:
 
     remaining = int(
         db.run(
-            "SELECT COUNT(*) FROM user "
-            "WHERE password_hash REGEXP '^[0-9a-fA-F]{32}$'"
+            "SELECT COUNT(*) FROM user WHERE "
+            "password_salt = '' OR password_algo = '' OR "
+            "password_iterations <= 0 OR password_hash LIKE '%$%' OR "
+            "password_hash REGEXP '^[0-9a-fA-F]{32}$'"
         ).strip()
     )
     check.ok(
-        "no legacy 32-hex password hashes remain in DB",
+        "no legacy/combined password rows remain in DB",
         remaining == 0,
         f"remaining={remaining}",
     )

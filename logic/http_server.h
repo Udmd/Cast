@@ -107,6 +107,7 @@ class HttpApiServer {
     Deps deps_;
     int sync_max_messages_{100};  // /api/sync 每会话最多返回条数
     int group_max_members_{500};
+    std::string password_algorithm_{"pbkdf2_sha256"};  // 当前统一算法
     int password_iterations_{100000};   // PBKDF2 当前迭代次数
     std::string dummy_password_hash_;   // 账号不存在时做等价校验耗时
     bool rate_limit_enabled_{true};
