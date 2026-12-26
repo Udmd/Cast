@@ -12,6 +12,7 @@
 #include "logging.h"
 #include "model.h"
 #include "msg_idemp.h"
+#include "seq_allocator.h"
 
 namespace zvcast {
 namespace {
@@ -90,12 +91,15 @@ PushToCometRequest BuildRecord(const UpstreamMessageRequest& req,
 
 LogicHandler::LogicHandler(RedisStore* redis, KafkaProducer* producer,
                            MessageDao* messages, GroupDao* groups,
-                           GroupCache* group_cache, const Config& cfg)
+                           GroupCache* group_cache, SessionDao* sessions,
+                           const Config& cfg)
     : redis_(redis),
       producer_(producer),
       messages_(messages),
       groups_(groups),
       group_cache_(group_cache),
+      sessions_(sessions),
+      recent_store_(redis, messages, cfg.session_recent_keep),
       recall_window_sec_(cfg.recall_window_sec >= 0 ? cfg.recall_window_sec
                                                      : 120),
       group_cache_ttl_ms_(cfg.group_member_cache_ms > 0
@@ -106,6 +110,7 @@ LogicHandler::LogicHandler(RedisStore* redis, KafkaProducer* producer,
                                  : 30),
       idemp_done_ttl_sec_(cfg.idemp_done_ttl_sec > 0 ? cfg.idemp_done_ttl_sec
                                                      : 86400),
+      seq_lease_batch_(cfg.seq_lease_batch > 0 ? cfg.seq_lease_batch : 100),
       admin_user_ids_(ParseAdminIds(cfg.admin_user_ids)),
       comet_addrs_(ParseCometTargets(cfg.comet_targets)) {
     // 单机默认部署兼容：logic.conf 没写 comet_targets 时也能把 typing 推到本机 comet-1。
@@ -294,6 +299,8 @@ co::Task<void> LogicHandler::SendChat(SeriesWork* series,
                 LOG_WARN("AddHotMessage replay failed session={} seq={}",
                          cm.session_id(), cm.msg_seq());
             }
+            // Kafka 已确认：ACK 前写入近期消息窗口（失败仅告警，不回滚）。
+            co_await recent_store_.CacheRecentMessage(series, cm);
             co_await CompleteIdempotencyWithRetry(
                 series, from.value(), req->client_msg_id(), sealed_owner,
                 claim.packed);
@@ -315,7 +322,8 @@ co::Task<void> LogicHandler::SendChat(SeriesWork* series,
     }
 
     // 1. 发号：会话内单调递增，Redis INCR 是唯一权威源。
-    const int64_t msg_seq = co_await redis_->IncrSessionSeq(series, session_id);
+    const int64_t msg_seq = co_await AllocateSessionSeq(
+        series, redis_, sessions_, session_id, seq_lease_batch_);
     if (msg_seq <= 0) {
         // 序号没发出去：只清理自己的 CLAIMED 状态，绝不 DECR。
         if (claimed) {
@@ -375,6 +383,8 @@ co::Task<void> LogicHandler::SendChat(SeriesWork* series,
     if (!hot_ok) {
         LOG_WARN("AddHotMessage failed session={} seq={}", session_id, msg_seq);
     }
+    // 5b. 近期消息窗口：Kafka acks=all 成功后、回 ACK 前写入，读历史可立即看到。
+    co_await recent_store_.CacheRecentMessage(series, cm);
 
     // 6. 已确认送达：幂等状态推进到 DONE，后续同 ID 重发直接回放 ACK。
     if (claimed) {
@@ -535,7 +545,8 @@ co::Task<void> LogicHandler::SendGroupChat(SeriesWork* series,
         SetError(resp->mutable_error(), 1007, "rate limit exceeded: send too fast");
         co_return;
     }
-    const int64_t msg_seq = co_await redis_->IncrSessionSeq(series, session_id);
+    const int64_t msg_seq = co_await AllocateSessionSeq(
+        series, redis_, sessions_, session_id, seq_lease_batch_);
     if (msg_seq <= 0) {
         if (claimed) {
             co_await redis_->AbortIdempotency(
@@ -731,7 +742,8 @@ co::Task<void> LogicHandler::HandleRecall(SeriesWork* series,
         SetError(resp->mutable_error(), 1007, "rate limit exceeded: send too fast");
         co_return;
     }
-    const int64_t msg_seq = co_await redis_->IncrSessionSeq(series, session_id);
+    const int64_t msg_seq = co_await AllocateSessionSeq(
+        series, redis_, sessions_, session_id, seq_lease_batch_);
     if (msg_seq <= 0) {
         SetError(resp->mutable_error(), 500, "allocate msg_seq failed");
         co_return;
@@ -817,6 +829,13 @@ co::Task<void> LogicHandler::HandleRecall(SeriesWork* series,
         SetError(resp->mutable_error(), 500, "send recall to kafka failed");
         co_return;
     }
+    // 撤回目标从近期窗口移除（否则旧原文会在历史合并时覆盖 MySQL 的
+    // recalled 行），再把撤回控制消息按正常链路写入近期窗口。
+    if (!co_await redis_->RemoveRecentMessage(series, session_id, target_seq)) {
+        LOG_WARN("RemoveRecentMessage failed session={} seq={}", session_id,
+                 target_seq);
+    }
+    co_await recent_store_.CacheRecentMessage(series, cm);
 
     *resp->mutable_message() = std::move(cm);
     SetError(resp->mutable_error(), 0, "ok");

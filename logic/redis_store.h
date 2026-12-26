@@ -20,7 +20,11 @@ namespace zvcast {
 // key：
 //   token:<token>         STRING  登录态 → uid，带 TTL
 //   route:<uid>           HASH    conn_id → comet_id（没有租约：Comet 崩溃会留脏路由，见 G5）
-//   session:<sid>:seq     STRING  会话序号，INCR 发号（Redis 丢了会从 1 重发，见 G3）
+//   session:<sid>:seq     STRING  会话已发出的最大序号（INCR 发号）
+//   session:<sid>:ceil    STRING  MySQL 已持久预留的号段上界；seq 到顶后 Logic
+//                                 先向 MySQL 预租新号段再推进 ceil
+//   session:<sid>:recent  ZSET    score=msg_seq，member=序列化 ChatMessage（近期消息窗口）
+//   session:<sid>:recent_acked STRING Job 已落盘最大 msg_seq（按水位安全裁窗）
 //   hotmsg:<sid>          STRING  多行 "seq\tMessage JSON"（热窗口，按 seq 升序）
 //   hot:user:<uid>        ZSET    score=最近活跃毫秒，member=session_id（发现热会话）
 //   read:<uid>            HASH    session_id→read_seq 读缓存（含 _loaded 标记）
@@ -104,10 +108,45 @@ class RedisStore {
     co::Task<std::optional<std::unordered_map<int64_t, std::vector<std::string>>>>
     GetUserRoutesBatch(SeriesWork* cur, std::vector<int64_t> user_ids);
 
-    // INCR session:<sid>:seq。<=0 表示失败。
+    // 在已预留号段 (seq, ceil] 内 INCR；没有可用号段或 Redis 状态缺失时
+    // 返回 NeedLease，由调用方先到 MySQL 预租再用 ApplySessionLeaseAndNext。
+    struct SeqStepResult {
+        enum class Status { kError, kIssued, kNeedLease };
+        Status status{Status::kError};
+        int64_t seq{0};  // kIssued: 新发序号；kNeedLease: 当前 seq（缺失为 0）
+    };
+    co::Task<SeqStepResult> TryNextSessionSeq(SeriesWork* cur,
+                                              std::string session_id);
+    // 应用 MySQL 预租的号段 (previous_high, new_high] 并尝试发一个号。
+    // Redis 缺少 seq（丢数据）时把 seq 初始化为 previous_high，绝不会回退/复用；
+    // 缺少 ceil（旧版本升级）时只推进 ceil，不回退已有 seq。
+    struct SeqApplyResult {
+        enum class Status { kError, kIssued, kRetry };
+        Status status{Status::kError};
+        int64_t seq{0};
+    };
+    co::Task<SeqApplyResult> ApplySessionLeaseAndNext(
+        SeriesWork* cur, std::string session_id, int64_t previous_high,
+        int64_t new_high);
+
+    // 兼容旧调用：不做号段门禁的直接 INCR。新代码应走 AllocateSessionSeq。
     co::Task<int64_t> IncrSessionSeq(SeriesWork* cur, std::string session_id);
     // GET session:<sid>:seq（不存在返回 0）。
     co::Task<int64_t> GetSessionSeq(SeriesWork* cur, std::string session_id);
+
+    // 写入/删除近期消息窗口 ZSET（同 msg_seq 覆盖旧成员）。
+    co::Task<bool> AddRecentMessage(SeriesWork* cur, std::string session_id,
+                                    int64_t msg_seq, std::string packed);
+    co::Task<bool> RemoveRecentMessage(SeriesWork* cur, std::string session_id,
+                                       int64_t msg_seq);
+    // 按 msg_seq 降序取 anchor_seq 之前（anchor<=0 不限上界）的最新 limit 条
+    // 原始 packed ChatMessage。nullopt = Redis 出错。
+    co::Task<std::optional<std::vector<std::string>>> ListRecentMessages(
+        SeriesWork* cur, std::string session_id, int64_t anchor_seq, int limit);
+    // MySQL 事务提交成功后由 Job 调用：GREATEST 抬高 recent_acked，再按
+    // upper = recent_acked - keep 删除 score <= upper 的已落盘旧消息。
+    co::Task<bool> AckPersistedRecent(SeriesWork* cur, std::string session_id,
+                                      int64_t persisted_seq, int keep);
 
     // 发送成功（Kafka acks=all）后写热窗口：消息 + 双方用户的热会话索引。
     // 失败只影响热读，MySQL 落盘兜底；调用方记录日志后照常 ACK。

@@ -14,6 +14,7 @@
 #include "kafka_producer.h"
 #include "logging.h"
 #include "model.h"
+#include "seq_allocator.h"
 #include "zvcast.pb.h"
 
 namespace zvcast {
@@ -101,8 +102,8 @@ co::Task<void> HttpApiServer::BroadcastGroupSystemMessage(
     const std::vector<int64_t>& targets) {
     if (!deps_.producer || gid <= 0 || targets.empty()) co_return;
     const std::string session_id = MakeGroupSessionId(gid);
-    const int64_t msg_seq =
-        co_await deps_.redis->IncrSessionSeq(series, session_id);
+    const int64_t msg_seq = co_await AllocateSessionSeq(
+        series, deps_.redis, deps_.sessions, session_id, seq_lease_batch_);
     if (msg_seq <= 0) {
         LOG_WARN("group system notice incr seq failed session={}", session_id);
         co_return;

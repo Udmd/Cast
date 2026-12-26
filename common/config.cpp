@@ -167,6 +167,8 @@ Config LoadConfig(const std::string& path) {
             cfg.group_max_members = as_int(cfg.group_max_members);
         else if (key == "group_member_cache_ms")
             cfg.group_member_cache_ms = as_int(cfg.group_member_cache_ms);
+        else if (key == "seq_lease_batch")
+            cfg.seq_lease_batch = as_int(cfg.seq_lease_batch);
         else if (key == "idemp_pending_ttl_sec")
             cfg.idemp_pending_ttl_sec = as_int(cfg.idemp_pending_ttl_sec);
         else if (key == "idemp_done_ttl_sec")
@@ -181,6 +183,8 @@ Config LoadConfig(const std::string& path) {
             cfg.sync_max_messages = as_int(cfg.sync_max_messages);
         else if (key == "hot_window_max_messages")
             cfg.hot_window_max_messages = as_int(cfg.hot_window_max_messages);
+        else if (key == "session_recent_keep")
+            cfg.session_recent_keep = as_int(cfg.session_recent_keep);
         else if (key == "poller_threads")
             cfg.poller_threads = as_int(cfg.poller_threads);
         else if (key == "handler_threads")

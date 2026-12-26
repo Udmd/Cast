@@ -14,6 +14,7 @@
 #include "kafka_producer.h"
 #include "logging.h"
 #include "model.h"
+#include "recent_window.h"
 #include "zvcast.pb.h"
 
 namespace zvcast {
@@ -163,7 +164,7 @@ co::Task<void> HttpApiServer::handleSingleSessionList(RequestContextPtr ctx) {
     finish_json(ctx, 0, "ok", data.Dump());
 }
 
-// 读路径 = 热窗口 ∪ MySQL：ACK 后还没落盘的消息也能在历史里立刻看到（G4）。
+// 读路径 = MySQL ∪ session:{sid}:recent：ACK 后还没落盘的消息也能在历史里立刻看到（G4）。
 co::Task<void> HttpApiServer::handleHistory(RequestContextPtr ctx) {
     const int64_t user_id = co_await Authenticate(ctx);
     if (user_id <= 0) co_return;
@@ -176,10 +177,10 @@ co::Task<void> HttpApiServer::handleHistory(RequestContextPtr ctx) {
         co_return;
     }
     int64_t anchor_seq = 0;
-    int limit = 20;
+    int limit = kDefaultHistoryLimit;
     JsonGetInt64(j, "anchor_seq", &anchor_seq);
     JsonGetInt(j, "limit", &limit);
-    if (limit <= 0) limit = 20;
+    limit = NormalizeHistoryLimit(limit);
 
     SeriesWork* series = request_series(ctx);
     RedisStore::HiddenMap hidden;
@@ -193,37 +194,38 @@ co::Task<void> HttpApiServer::handleHistory(RequestContextPtr ctx) {
         return hidden_it != hidden.end() && hidden_it->second.count(seq) > 0;
     };
 
-    auto [ok, msgs, err] =
-        co_await co::Await<bool, std::vector<Message>, std::string>(
-            [&](auto done) {
-                deps_.messages->ListMessages(series, session_id, anchor_seq,
-                                             limit, std::move(done));
-            });
-    if (!ok) {
-        finish_error(ctx, 500, fmt::format("query history failed: {}", err));
+    auto hist = co_await conversations_.GetHistory(series, session_id,
+                                                   anchor_seq, limit);
+    if (!hist.ok) {
+        finish_error(ctx, 500,
+                     fmt::format("query history failed: {}", hist.err));
         co_return;
     }
 
-    std::map<int64_t, std::string, std::greater<int64_t>> by_seq;
-    for (const auto& m : msgs) {
+    std::map<int64_t, std::string> by_seq;
+    for (const auto& m : hist.messages) {
         if (m.msg_seq <= join_seq || is_hidden(m.msg_seq)) continue;
-        by_seq.emplace(m.msg_seq, MessageToHttpJson(m));
+        by_seq[m.msg_seq] = MessageToHttpJson(m);
     }
+    // 兼容旧热窗口（hotmsg）：群聊系统消息/未落盘撤回墓碑仍由它即时覆盖。
     auto hot = co_await deps_.redis->GetHotRangeDesc(series, session_id,
                                                      anchor_seq, limit);
     if (hot) {
         for (const auto& rec : hot->messages) {
             if (rec.seq <= join_seq || is_hidden(rec.seq)) continue;
-            // 热窗口优先于 MySQL：撤回后热窗口里的 recalled 版本覆盖库里的旧行。
+            if (anchor_seq > 0 && rec.seq >= anchor_seq) continue;
             by_seq[rec.seq] = rec.json;
         }
     }
+    // 取最新 limit 条，最终按 msg_seq 升序返回。
     std::vector<std::string> merged;
     merged.reserve(std::min<size_t>(by_seq.size(), static_cast<size_t>(limit)));
-    for (const auto& [seq, raw] : by_seq) {
-        if (static_cast<int>(merged.size()) >= limit) break;
-        merged.push_back(raw);
+    for (auto it = by_seq.rbegin();
+         it != by_seq.rend() && static_cast<int>(merged.size()) < limit;
+         ++it) {
+        merged.push_back(it->second);
     }
+    std::reverse(merged.begin(), merged.end());
     WriteHistoryJson(ctx, merged);
 }
 

@@ -2,6 +2,7 @@
 
 #include "co_task.h"
 #include "config.h"
+#include "conversation_store.h"
 #include "group_dao.h"
 #include "message_dao.h"
 #include "net/http_server_lite.h"
@@ -105,8 +106,10 @@ class HttpApiServer {
                                              std::vector<size_t> indices);
 
     Deps deps_;
+    ConversationStore conversations_;  // history 并行合并 read
     int sync_max_messages_{100};  // /api/sync 每会话最多返回条数
     int group_max_members_{500};
+    int64_t seq_lease_batch_{100};  // 会话序号 MySQL 号段预租大小
     std::string password_algorithm_{"pbkdf2_sha256"};  // 当前统一算法
     int password_iterations_{100000};   // PBKDF2 当前迭代次数
     std::string dummy_password_hash_;   // 账号不存在时做等价校验耗时

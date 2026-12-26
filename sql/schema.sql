@@ -44,6 +44,16 @@ CREATE TABLE IF NOT EXISTS `session` (
   KEY `idx_user2` (`user2_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- 会话序号持久预留水位。Logic 发号前先在 MySQL 原子预租一段号
+-- （reserved_high = 已承诺可发出的最大 msg_seq），再在 Redis 内 INCR；
+-- Redis 丢数据时从 reserved_high 之后续号，绝不与已落盘主键冲突。
+CREATE TABLE IF NOT EXISTS `session_seq` (
+  `session_id` VARCHAR(128) NOT NULL,
+  `reserved_high` BIGINT NOT NULL DEFAULT 0,
+  `updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`session_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- 消息表。主键即业务唯一键 (session_id, msg_seq)：Kafka 至少一次投递的重复靠它吸收。
 CREATE TABLE IF NOT EXISTS `message` (
   `session_id` VARCHAR(128) NOT NULL,

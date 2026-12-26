@@ -10,6 +10,7 @@
 #include "model.h"
 #include "mysql_txn.h"
 #include "proto_enums.h"
+#include "recent_window.h"
 #include "sql/message_sql.h"
 #include "sql/session_sql.h"
 #include "wf_mysql.h"
@@ -126,12 +127,18 @@ std::vector<MySQLTransactionStep> BuildRecallSteps(
     return steps;
 }
 
+struct PersistState;
+co::Task<void> AckRecentThenFinish(std::shared_ptr<PersistState> st);
+
 // hop 挂在 PersistState：txn → dup 回退 → 逐条 INSERT。
 // insert_one 必须是成员：回调 shared_from_this 保活。不要把步进挂在
 // 会过期的局部 shared_ptr<function> 上，否则 SELECT 后 inflight 挂死。
 struct PersistState : std::enable_shared_from_this<PersistState> {
     SeriesWork* cur{nullptr};
     std::string mysql_url;
+    RedisStore* redis{nullptr};
+    int recent_keep{0};
+    std::string session_id;
     std::vector<PushToCometRequest> reqs;  // 本批记录（同一 session）
     std::vector<sql::message::InsertRow> rows;
     int64_t max_seq{0};  // 本批最大 seq，upsert GREATEST
@@ -145,9 +152,19 @@ struct PersistState : std::enable_shared_from_this<PersistState> {
         if (done) done(ok);
     }
 
+    // MySQL 事务提交成功后：先按已落盘水位推进 recent_acked 并安全裁窗，
+    // 再提交消费 offset。Redis 失败只告警，不阻塞落盘。
+    void finish_persisted() {
+        if (redis && recent_keep > 0 && max_seq > 0 && !session_id.empty()) {
+            co::Spawn(AckRecentThenFinish(shared_from_this()));
+            return;
+        }
+        finish(true);
+    }
+
     void apply_recalls(size_t index) {
         if (index >= recall_steps.size()) {
-            finish(true);
+            finish_persisted();
             return;
         }
         push_mysql_query(
@@ -268,7 +285,7 @@ struct PersistState : std::enable_shared_from_this<PersistState> {
 
     void on_txn(const MySQLTransactionResult& result) {
         if (result.success) {
-            finish(true);
+            finish_persisted();
             return;
         }
         if (result.error_code == kMysqlDupEntry) {
@@ -291,6 +308,20 @@ struct PersistState : std::enable_shared_from_this<PersistState> {
     }
 };
 
+co::Task<void> AckRecentThenFinish(std::shared_ptr<PersistState> st) {
+    if (st->redis && st->recent_keep > 0 && st->max_seq > 0 &&
+        !st->session_id.empty()) {
+        const bool ok = co_await st->redis->AckPersistedRecent(
+            st->cur, st->session_id, st->max_seq, st->recent_keep);
+        if (!ok) {
+            LOG_WARN(
+                "[Persist] AckPersistedRecent failed session={} seq={}",
+                st->session_id, st->max_seq);
+        }
+    }
+    st->finish(true);
+}
+
 }  // namespace
 
 bool PersistHandler::Init() {
@@ -300,6 +331,18 @@ bool PersistHandler::Init() {
     }
     mysql_url_ = BuildMysqlUrl(cfg_.mysql_host, cfg_.mysql_port, cfg_.mysql_user,
                                cfg_.mysql_password, cfg_.mysql_db);
+    if (cfg_.session_recent_keep > 0) {
+        RedisStore::Options ro;
+        ro.host = cfg_.redis_host;
+        ro.port = cfg_.redis_port;
+        ro.password = cfg_.redis_password;
+        ro.db = cfg_.redis_db;
+        ro.timeout_ms = cfg_.redis_rw_timeout_ms;
+        if (!redis_.Init(ro)) {
+            LOG_ERROR("[Persist] Redis init failed, recent window trim disabled");
+            return false;
+        }
+    }
 
     KafkaConsumer::Options opts;
     opts.max_batch = static_cast<size_t>(std::max(1, cfg_.job_max_batch));
@@ -356,6 +399,9 @@ void PersistHandler::HandleBatch(const std::vector<std::string>& values,
     auto st = std::make_shared<PersistState>();
     st->cur = cur;
     st->mysql_url = mysql_url_;
+    st->redis = cfg_.session_recent_keep > 0 ? &redis_ : nullptr;
+    st->recent_keep = cfg_.session_recent_keep;
+    st->session_id = reqs.front().message().session_id();
     st->reqs = std::move(reqs);
     st->rows = std::move(rows);
     st->max_seq = max_seq;

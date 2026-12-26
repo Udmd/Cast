@@ -10,6 +10,7 @@ class GroupDao;
 class KafkaProducer;
 class MessageDao;
 class RedisStore;
+class SessionDao;
 struct Config;
 
 // srpc 外壳：LogicService 的三个 RPC 各起一个协程，挂在请求 series 上。
@@ -17,7 +18,8 @@ class LogicSrpcService {
    public:
     LogicSrpcService(RedisStore* redis, KafkaProducer* producer,
                      MessageDao* messages, GroupDao* groups,
-                     GroupCache* group_cache, const Config& cfg);
+                     GroupCache* group_cache, SessionDao* sessions,
+                     const Config& cfg);
     ~LogicSrpcService();
 
     bool Start(const std::string& addr, int port);

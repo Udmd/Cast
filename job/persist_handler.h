@@ -6,6 +6,7 @@
 
 #include "config.h"
 #include "kafka_consumer.h"
+#include "redis_store.h"
 #include "series_push.h"
 #include "zvcast.pb.h"
 
@@ -33,6 +34,7 @@ class PersistHandler {
     Config cfg_;
     KafkaConsumer consumer_;  // group=`{kafka_consumer_group}_persist`
     std::string mysql_url_;   // workflow MySQL URL
+    RedisStore redis_;        // 落盘后推进 recent_acked 并裁窗
 };
 
 }  // namespace zvcast

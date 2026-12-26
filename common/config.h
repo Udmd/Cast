@@ -54,6 +54,10 @@ struct Config {
     int group_max_members{500};       // 群规模上限，超过建议用聊天室
     int group_member_cache_ms{1000};  // 成员缓存 TTL，上限 1000ms
 
+    // ---- 会话序号号段 ----
+    // 每次向 MySQL 预租的会话序号数量；Redis 丢失时最多跳过未用完的号段。
+    int seq_lease_batch{100};
+
     // ---- 消息幂等 ----
     // CLAIMED / PREPARED 状态 TTL；DONE 状态保存 packed 回放 ACK 的 TTL。
     int idemp_pending_ttl_sec{30};
@@ -70,6 +74,8 @@ struct Config {
     int sync_max_messages{100};
     // Redis 热窗口每个会话保留的消息条数（读路径 hot ∪ MySQL 合并）。
     int hot_window_max_messages{500};
+    // 近期消息窗口（session:<sid>:recent）按已落盘水位裁剪后保留的条数；<=0 关闭。
+    int session_recent_keep{200};
 
     // ---- 限流与防刷 ----
     bool rate_limit_enabled{true};

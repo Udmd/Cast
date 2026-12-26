@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "logging.h"
+#include "recent_window.h"
 #include "wf_runtime.h"
 #include "workflow/RedisMessage.h"
 #include "workflow/WFFacilities.h"
@@ -81,7 +82,114 @@ std::string TokenKey(const std::string& token) { return "token:" + token; }
 std::string RouteKey(int64_t uid) { return fmt::format("route:{}", uid); }
 std::string RouteCometKey(int64_t uid) { return fmt::format("routecomet:{}", uid); }
 std::string SeqKey(const std::string& sid) { return "session:" + sid + ":seq"; }
+std::string SeqCeilKey(const std::string& sid) {
+    return "session:" + sid + ":ceil";
+}
+
+// 号段内发号：KEYS[1]=seq, KEYS[2]=ceil。
+// 返回 {1, new_seq} 成功；{0, current_seq} 需要向 MySQL 预租或补 ceil；
+// 状态缺失（seq/ceil 任一不存在）也返回 {0, existing_seq_or_0}。
+constexpr const char* kSeqTryNextScript = R"lua(
+local seq_raw = redis.call('GET', KEYS[1])
+local ceil_raw = redis.call('GET', KEYS[2])
+if not seq_raw or not ceil_raw then
+  local cur = 0
+  if seq_raw then
+    cur = tonumber(seq_raw) or 0
+  end
+  return {0, cur}
+end
+local seq = tonumber(seq_raw)
+local ceil = tonumber(ceil_raw)
+if not seq or seq <= 0 or not ceil then
+  return {0, 0}
+end
+if seq < ceil then
+  local n = redis.call('INCR', KEYS[1])
+  return {1, n}
+end
+return {0, seq}
+)lua";
+
+// 应用 MySQL 预租号段：KEYS[1]=seq, KEYS[2]=ceil,
+// ARGV[1]=previous_high, ARGV[2]=new_high。
+// seq 丢了：从 previous_high（MySQL 持久水位）之后续号，绝不从 0/1 重发。
+constexpr const char* kSeqApplyLeaseScript = R"lua(
+local old_high = tonumber(ARGV[1])
+local new_high = tonumber(ARGV[2])
+if not old_high or not new_high or new_high <= old_high then
+  return {0, 0}
+end
+local seq_raw = redis.call('GET', KEYS[1])
+local ceil_raw = redis.call('GET', KEYS[2])
+local seq = nil
+if seq_raw then
+  seq = tonumber(seq_raw)
+end
+if not seq_raw or not seq or seq <= 0 then
+  redis.call('SET', KEYS[1], tostring(old_high))
+  redis.call('SET', KEYS[2], tostring(new_high))
+  local n = redis.call('INCR', KEYS[1])
+  return {1, n}
+end
+local ceil = 0
+if ceil_raw then
+  ceil = tonumber(ceil_raw) or 0
+end
+if new_high > ceil then
+  ceil = new_high
+  redis.call('SET', KEYS[2], tostring(ceil))
+end
+if seq < ceil then
+  local n = redis.call('INCR', KEYS[1])
+  return {1, n}
+end
+return {0, seq}
+)lua";
 std::string HotKey(const std::string& sid) { return "hotmsg:" + sid; }
+std::string RecentKey(const std::string& sid) {
+    return "session:" + sid + ":recent";
+}
+std::string RecentAckedKey(const std::string& sid) {
+    return "session:" + sid + ":recent_acked";
+}
+
+// 写近期窗口：同 msg_seq 先删旧成员再 ZADD，保证覆盖旧内容。
+constexpr const char* kRecentAddScript = R"lua(
+local key = KEYS[1]
+local score = ARGV[1]
+redis.call('ZREMRANGEBYSCORE', key, score, score)
+redis.call('ZADD', key, score, ARGV[2])
+return 1
+)lua";
+
+// 按已落盘水位裁窗：KEYS[1]=recent, KEYS[2]=recent_acked
+// ARGV[1]=persisted_seq, ARGV[2]=keep。
+// 用 GREATEST 抬高 acked 后，只删 score <= acked - keep；未落盘消息
+// （score > acked）永远保留，因此 Job 积压时窗口自动拉长兜住全部未落盘消息。
+constexpr const char* kRecentAckTrimScript = R"lua(
+local recent = KEYS[1]
+local acked_key = KEYS[2]
+local max_seq = tonumber(ARGV[1])
+local keep = tonumber(ARGV[2])
+if not max_seq or max_seq <= 0 then
+  return {0, 0}
+end
+local old = tonumber(redis.call('GET', acked_key)) or 0
+local acked = old
+if max_seq > acked then
+  acked = max_seq
+  redis.call('SET', acked_key, tostring(acked))
+end
+local upper = 0
+if keep and keep > 0 and acked > keep then
+  upper = acked - keep
+end
+if upper > 0 then
+  redis.call('ZREMRANGEBYSCORE', recent, '-inf', upper)
+end
+return {acked, upper}
+)lua";
 std::string HotUserKey(int64_t uid) { return fmt::format("hot:user:{}", uid); }
 std::string ReadCacheKey(int64_t uid) { return fmt::format("read:{}", uid); }
 std::string AdminKey(int64_t uid) { return fmt::format("admin:{}", uid); }
@@ -602,6 +710,131 @@ co::Task<int64_t> RedisStore::IncrSessionSeq(SeriesWork* cur,
     const CmdResult r = co_await Exec(cur, &cmd);
     if (!r.ok || !r.reply.is_integer()) co_return 0;
     co_return r.reply.integer();
+}
+
+co::Task<RedisStore::SeqStepResult> RedisStore::TryNextSessionSeq(
+    SeriesWork* cur, std::string session_id) {
+    SeqStepResult out;
+    if (session_id.empty()) co_return out;
+    const Cmd cmd{"EVAL",
+                  {kSeqTryNextScript, "2", SeqKey(session_id),
+                   SeqCeilKey(session_id)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_array() || r.reply.size() < 2) co_return out;
+    const int64_t code = r.reply[0].is_integer()
+                             ? r.reply[0].integer()
+                             : ReplyInt(r.reply[0]);
+    const int64_t value = r.reply[1].is_integer()
+                              ? r.reply[1].integer()
+                              : ReplyInt(r.reply[1]);
+    if (code == 1) {
+        out.status = SeqStepResult::Status::kIssued;
+        out.seq = value;
+    } else if (code == 0) {
+        out.status = SeqStepResult::Status::kNeedLease;
+        out.seq = value;
+    }
+    co_return out;
+}
+
+co::Task<RedisStore::SeqApplyResult> RedisStore::ApplySessionLeaseAndNext(
+    SeriesWork* cur, std::string session_id, int64_t previous_high,
+    int64_t new_high) {
+    SeqApplyResult out;
+    if (session_id.empty() || new_high <= previous_high ||
+        previous_high < 0) {
+        co_return out;
+    }
+    const Cmd cmd{"EVAL",
+                  {kSeqApplyLeaseScript, "2", SeqKey(session_id),
+                   SeqCeilKey(session_id), std::to_string(previous_high),
+                   std::to_string(new_high)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_array() || r.reply.size() < 2) co_return out;
+    const int64_t code = r.reply[0].is_integer()
+                             ? r.reply[0].integer()
+                             : ReplyInt(r.reply[0]);
+    const int64_t value = r.reply[1].is_integer()
+                              ? r.reply[1].integer()
+                              : ReplyInt(r.reply[1]);
+    if (code == 1) {
+        out.status = SeqApplyResult::Status::kIssued;
+        out.seq = value;
+    } else if (code == 0) {
+        out.status = SeqApplyResult::Status::kRetry;
+    }
+    co_return out;
+}
+
+co::Task<bool> RedisStore::AddRecentMessage(SeriesWork* cur,
+                                            std::string session_id,
+                                            int64_t msg_seq,
+                                            std::string packed) {
+    if (session_id.empty() || msg_seq <= 0 || packed.empty()) co_return false;
+    const Cmd cmd{"EVAL",
+                  {kRecentAddScript, "1", RecentKey(session_id),
+                   std::to_string(msg_seq), std::move(packed)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok) {
+        LOG_WARN("recent add failed session={} seq={}", session_id, msg_seq);
+    }
+    co_return r.ok;
+}
+
+co::Task<bool> RedisStore::RemoveRecentMessage(SeriesWork* cur,
+                                               std::string session_id,
+                                               int64_t msg_seq) {
+    if (session_id.empty() || msg_seq <= 0) co_return false;
+    const Cmd cmd{"ZREMRANGEBYSCORE",
+                  {RecentKey(session_id), std::to_string(msg_seq),
+                   std::to_string(msg_seq)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    co_return r.ok;
+}
+
+co::Task<std::optional<std::vector<std::string>>>
+RedisStore::ListRecentMessages(SeriesWork* cur, std::string session_id,
+                               int64_t anchor_seq, int limit) {
+    if (session_id.empty()) co_return std::vector<std::string>{};
+    if (limit <= 0) limit = 20;
+    std::vector<std::string> params;
+    params.reserve(6);
+    params.push_back(RecentKey(session_id));
+    if (anchor_seq > 0) {
+        params.push_back("(" + std::to_string(anchor_seq));
+    } else {
+        params.push_back("+inf");
+    }
+    params.push_back("-inf");
+    params.push_back("LIMIT");
+    params.push_back("0");
+    params.push_back(std::to_string(limit));
+    const Cmd cmd{"ZREVRANGEBYSCORE", std::move(params)};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
+    std::vector<std::string> out;
+    out.reserve(r.reply.size());
+    for (size_t i = 0; i < r.reply.size(); ++i) {
+        if (r.reply[i].is_string()) out.push_back(r.reply[i].data().s);
+    }
+    co_return out;
+}
+
+co::Task<bool> RedisStore::AckPersistedRecent(SeriesWork* cur,
+                                              std::string session_id,
+                                              int64_t persisted_seq, int keep) {
+    if (session_id.empty() || persisted_seq <= 0 || keep <= 0) co_return false;
+    const Cmd cmd{"EVAL",
+                  {kRecentAckTrimScript, "2", RecentKey(session_id),
+                   RecentAckedKey(session_id), std::to_string(persisted_seq),
+                   std::to_string(keep)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_array() || r.reply.size() < 1) {
+        LOG_WARN("recent ack trim failed session={} seq={}", session_id,
+                 persisted_seq);
+        co_return false;
+    }
+    co_return true;
 }
 
 co::Task<bool> RedisStore::AddHotMessage(SeriesWork* cur, std::string session_id,
