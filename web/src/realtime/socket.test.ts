@@ -155,6 +155,42 @@ describe('CometSocket', () => {
     expect(socket.state).toMatchObject({ status: 'open', attempt: 0 });
   });
 
+  it('rejoins chatroom subscriptions after reconnect', async () => {
+    const { socket } = setup();
+    socket.start();
+    last().open();
+    socket.joinRoom(7);
+    socket.joinRoom(8);
+    expect(last().sent.map((item) => JSON.parse(item))).toEqual([
+      { type: 'chatroom_join', room_id: 7 },
+      { type: 'chatroom_join', room_id: 8 },
+    ]);
+
+    last().sent = [];
+    last().drop();
+    await vi.advanceTimersByTimeAsync(999);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeSocket.instances).toHaveLength(2);
+    last().open();
+    expect(last().sent.map((item) => JSON.parse(item))).toEqual([
+      { type: 'chatroom_join', room_id: 7 },
+      { type: 'chatroom_join', room_id: 8 },
+    ]);
+    // 离开的房间不再重订
+    socket.leaveRoom(7);
+    expect(socket.rooms.has(7)).toBe(false);
+  });
+
+  it('tracks rooms added directly to the set and resends on open', () => {
+    const { socket } = setup();
+    socket.rooms.add(42);
+    socket.start();
+    last().open();
+    expect(last().sent.map((item) => JSON.parse(item))).toEqual([
+      { type: 'chatroom_join', room_id: 42 },
+    ]);
+  });
+
   it('waits for onConnected before reporting open and buffers frames meanwhile', async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {

@@ -11,6 +11,8 @@
 #include "recent_window.h"
 #include "redis_store.h"
 #include "series_push.h"
+#include "session_dao.h"
+#include "user_session_state_dao.h"
 #include "workflow/WFTaskFactory.h"
 
 namespace zvcast {
@@ -178,6 +180,186 @@ co::Task<ConversationStore::HistoryResult> ConversationStore::GetHistory(
     }
     result.messages =
         MergeHistoryMessages(mysql_msgs, recent_msgs, anchor_seq, limit);
+    co_return result;
+}
+
+co::Task<ConversationStore::MarkReadResult> ConversationStore::MarkRead(
+    SeriesWork* series, int64_t user_id, const std::string& session_id,
+    int64_t requested_read_seq) {
+    MarkReadResult result;
+    if (user_id <= 0 || session_id.empty()) {
+        result.err = "invalid arguments";
+        co_return result;
+    }
+    if (!states_) {
+        result.err = "read state store unavailable";
+        co_return result;
+    }
+    if (requested_read_seq < 0) requested_read_seq = 0;
+
+    // 上界：当前已发出最大序号（含尚未落盘的消息）；Redis 无计数器时回退
+    // MySQL 已落盘水位 session.last_msg_seq。
+    int64_t issued = 0;
+    bool have_upper = false;
+    if (redis_) {
+        auto seq = co_await redis_->PeekSessionIssuedSeq(series, session_id);
+        if (seq && *seq > 0) {
+            issued = *seq;
+            have_upper = true;
+        }
+    }
+    if (!have_upper && sessions_) {
+        auto [sok, session, serr] =
+            co_await co::Await<bool, Session, std::string>([&](auto done) {
+                sessions_->GetSessionById(series, session_id, std::move(done));
+            });
+        if (sok) {
+            issued = session.last_msg_seq;
+        } else if (!serr.empty() && serr != "session not found") {
+            LOG_WARN("MarkRead fallback persisted seq failed session={} err={}",
+                     session_id, serr);
+        }
+    }
+    int64_t target = std::min(requested_read_seq, issued);
+    if (target < 0) target = 0;
+
+    // 当前已读游标：优先读 Redis read_seq 缓存，命中时不再重复查 MySQL。
+    // 缓存未命中才回源 MySQL；MySQL 侧写入仍走 GREATEST、Redis 走单调 Lua，
+    // 即使缓存落后也不会让任一存储回退。
+    int64_t current = 0;
+    bool have_current = false;
+    if (redis_) {
+        auto cached = co_await redis_->GetReadSeqCache(series, session_id,
+                                                       user_id);
+        if (cached) {
+            current = *cached;
+            have_current = true;
+        }
+    }
+    if (!have_current) {
+        auto [ok, db_current, err] =
+            co_await co::Await<bool, int64_t, std::string>([&](auto done) {
+                states_->GetReadSeq(series, user_id, session_id,
+                                    std::move(done));
+            });
+        if (!ok) {
+            result.err = err.empty() ? "get read_seq failed" : err;
+            co_return result;
+        }
+        current = db_current;
+        if (target <= current) {
+            if (redis_ && current > 0) {
+                // 缓存缺失/落后时顺带回填到 MySQL 权威值（Lua 单调只升）。
+                auto stored = co_await redis_->SetReadSeqMonotonic(
+                    series, session_id, user_id, current);
+                if (!stored) {
+                    LOG_WARN("SetReadSeqMonotonic heal failed session={} uid={}",
+                             session_id, user_id);
+                }
+            }
+            result.ok = true;
+            result.changed = false;
+            result.read_seq = current;
+            co_return result;
+        }
+    } else if (target <= current) {
+        result.ok = true;
+        result.changed = false;
+        result.read_seq = current;
+        co_return result;
+    }
+
+    auto [uok, uerr] = co_await co::Await<bool, std::string>([&](auto done) {
+        states_->UpsertReadSeq(series, user_id, session_id, target,
+                               std::move(done));
+    });
+    if (!uok) {
+        result.err = uerr.empty() ? "mark read failed" : uerr;
+        co_return result;
+    }
+    if (redis_) {
+        auto stored = co_await redis_->SetReadSeqMonotonic(
+            series, session_id, user_id, target);
+        if (!stored) {
+            LOG_WARN("SetReadSeqMonotonic failed session={} uid={} seq={}",
+                     session_id, user_id, target);
+        }
+    }
+    result.ok = true;
+    result.changed = true;
+    result.read_seq = target;
+    co_return result;
+}
+
+co::Task<ConversationStore::UnreadResult> ConversationStore::GetUnread(
+    SeriesWork* series, int64_t user_id, const std::string& session_id,
+    int64_t join_seq) {
+    UnreadResult result;
+    if (user_id <= 0 || session_id.empty()) {
+        result.err = "invalid arguments";
+        co_return result;
+    }
+
+    int64_t read_seq = 0;
+    bool cache_hit = false;
+    if (redis_) {
+        auto cached =
+            co_await redis_->GetReadSeqCache(series, session_id, user_id);
+        if (cached) {
+            read_seq = *cached;
+            cache_hit = true;
+        }
+    }
+    if (!cache_hit) {
+        if (!states_) {
+            result.err = "read state store unavailable";
+            co_return result;
+        }
+        auto [rok, db_read, rerr] =
+            co_await co::Await<bool, int64_t, std::string>([&](auto done) {
+                states_->GetReadSeq(series, user_id, session_id,
+                                    std::move(done));
+            });
+        if (!rok) {
+            result.err = rerr.empty() ? "get read_seq failed" : rerr;
+            co_return result;
+        }
+        read_seq = db_read;
+        if (redis_) {
+            auto stored = co_await redis_->SetReadSeqMonotonic(
+                series, session_id, user_id, read_seq);
+            if (!stored) {
+                LOG_WARN("backfill read_seq cache failed session={} uid={}",
+                         session_id, user_id);
+            }
+        }
+    }
+
+    int64_t persisted = 0;
+    if (sessions_) {
+        auto [sok, session, serr] =
+            co_await co::Await<bool, Session, std::string>([&](auto done) {
+                sessions_->GetSessionById(series, session_id, std::move(done));
+            });
+        if (sok) {
+            persisted = session.last_msg_seq;
+        } else if (!serr.empty() && serr != "session not found") {
+            LOG_WARN("GetUnread query session failed session={} err={}",
+                     session_id, serr);
+        }
+    }
+
+    const int64_t effective_read = std::max(read_seq, join_seq > 0 ? join_seq : 0);
+    int64_t unread = persisted > effective_read ? persisted - effective_read : 0;
+    if (redis_) {
+        // 撤回控制消息与被撤回的原消息不计入未读。
+        const int64_t special = co_await redis_->CountSpecialSeqsAfter(
+            series, session_id, effective_read);
+        if (special > 0) unread = std::max<int64_t>(0, unread - special);
+    }
+    result.ok = true;
+    result.unread = unread;
+    result.read_seq = read_seq;
     co_return result;
 }
 

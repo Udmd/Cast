@@ -66,6 +66,8 @@ const CLOSE_UNAUTHORIZED = 4001;
  * - 从未建连成功或收到 4001 时先用 HTTP 复核 token，失效则停止并回调 onUnauthorized。
  */
 export class CometSocket {
+  /** 当前已进入的聊天室集合；断线重连 onopen 后自动逐个重发 chatroom_join */
+  readonly rooms = new Set<number>();
   private readonly options: Required<
     Pick<CometSocketOptions, 'ackTimeoutMs' | 'baseDelayMs' | 'maxDelayMs' | 'createSocket'>
   > &
@@ -122,14 +124,37 @@ export class CometSocket {
     ws.send(JSON.stringify(frame));
   }
 
-  /** 发送上行帧（单聊 / 撤回 / 删除），在收到对应 ACK 时 resolve；error/超时 reject */
+  /** 进入聊天室：记录到 rooms，连接已打开时立即发送 chatroom_join */
+  joinRoom(roomId: number): void {
+    if (!Number.isFinite(roomId) || roomId <= 0) return;
+    this.rooms.add(roomId);
+    this.sendChatroomJoin(roomId);
+  }
+
+  /** 离开聊天室：从 rooms 移除；连接已打开时通知服务端 */
+  leaveRoom(roomId: number): void {
+    this.rooms.delete(roomId);
+    const ws = this.ws;
+    if (!ws || !this.isOpen) return;
+    ws.send(JSON.stringify({ type: 'chatroom_leave', room_id: roomId }));
+  }
+
+  /** 发送上行帧（单聊 / 撤回 / 删除 / chatroom_join），ACK 时 resolve；error/超时 reject */
   sendMessage(frame: UpstreamFrame): Promise<AckFrame> {
     const ws = this.ws;
     if (!ws || !this.isOpen) {
       return Promise.reject(new SocketError('未连接到消息服务器，请稍候重试'));
     }
+    if (frame.type === 'chatroom_join' && frame.room_id > 0) {
+      this.rooms.add(frame.room_id);
+    }
+    const id = frame.client_msg_id;
+    if (!id) {
+      // 无 client_msg_id 的帧（如 chatroom_join）不等 ACK，直接发送。
+      ws.send(JSON.stringify(frame));
+      return Promise.resolve({ type: 'ack' });
+    }
     return new Promise((resolve, reject) => {
-      const id = frame.client_msg_id;
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new SocketError('发送超时，请重试'));
@@ -137,6 +162,16 @@ export class CometSocket {
       this.pending.set(id, { resolve, reject, timer });
       ws.send(JSON.stringify(frame));
     });
+  }
+
+  private sendChatroomJoin(roomId: number) {
+    const ws = this.ws;
+    if (!ws || !this.isOpen) return;
+    ws.send(JSON.stringify({ type: 'chatroom_join', room_id: roomId }));
+  }
+
+  private rejoinRooms() {
+    for (const roomId of this.rooms) this.sendChatroomJoin(roomId);
   }
 
   private setState(next: ConnectionState) {
@@ -194,6 +229,7 @@ export class CometSocket {
       if (!hook) {
         this.ready = true;
         this.setState({ status: 'open', attempt: 0, retryAt: null });
+        this.rejoinRooms();
         return;
       }
       // 同步（首次/重连补拉）完成前不报告 open，下行帧先缓存。
@@ -209,6 +245,7 @@ export class CometSocket {
           if (generation !== this.generation || this.ws !== socket) return;
           this.ready = true;
           this.setState({ status: 'open', attempt: 0, retryAt: null });
+          this.rejoinRooms();
           const frames = this.pendingFrames;
           this.pendingFrames = [];
           for (const data of frames) this.handleMessage(data);

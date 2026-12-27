@@ -168,9 +168,15 @@ def main() -> int:
             and got_seqs == list(range(1, args.messages + 1)),
             {k: (entry or {}).get(k) for k in ("latest_seq", "read_seq", "unread", "has_more")},
         )
+        # unread 只认已落盘水位，等 Persist 追上这批消息。
+        deadline = time.time() + 5
+        off_unread = unread_of(http, users[idx]["token"], sid)
+        while off_unread != args.messages and time.time() < deadline:
+            time.sleep(0.1)
+            off_unread = unread_of(http, users[idx]["token"], sid)
         check.ok(
             f"offline member {idx} /api/session/unread = 100",
-            unread_of(http, users[idx]["token"], sid) == args.messages,
+            off_unread == args.messages,
         )
         _, lst = http.post("/api/session/list_single", {}, headers=bearer(users[idx]["token"]))
         lst_sessions = ((lst or {}).get("data") or {}).get("sessions") or []

@@ -132,6 +132,25 @@ describe('mergeTimeline', () => {
     expect(mergeTimeline([a], [b])).toHaveLength(1);
   });
 
+  it('merges delayed live pushes by key and msgId without duplicates or disorder', () => {
+    const history = [
+      chat({ key: 'm:s-3', msgId: 's-3', seq: 3 }),
+      chat({ key: 'm:s-2', msgId: 's-2', seq: 2 }),
+      chat({ key: 'm:s-1', msgId: 's-1', seq: 1 }),
+    ];
+    const live = [
+      // 迟到回推：同 msgId 但 key 形态不同（无 client_msg_id）
+      chat({ key: 'c:1:old', clientMsgId: 'old', msgId: 's-2', seq: 2, text: 'dup' }),
+      // 乱序到达的新消息
+      chat({ key: 'c:1:new-shot', clientMsgId: 'new-shot', msgId: 's-5', seq: 5 }),
+      chat({ key: 'm:s-4', msgId: 's-4', seq: 4 }),
+      chat({ key: 'c:1:new-shot', clientMsgId: 'new-shot', msgId: 's-5', seq: 5 }),
+    ];
+    const merged = mergeTimeline(history, live);
+    expect(merged.map((item) => item.seq)).toEqual([1, 2, 3, 4, 5]);
+    expect(merged.find((item) => item.seq === 2)?.text).toBe('x');
+  });
+
 
   it('maps group system messages from history and realtime frames', () => {
     const fromHistory = messageFromHistory(

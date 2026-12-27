@@ -200,36 +200,30 @@ export function seqKey(item: Pick<ChatMessage, 'sessionId' | 'seq'>) {
  * 或同 (session_id, msg_seq)）去掉。
  */
 export function mergeTimeline(history: ChatMessage[], live: ChatMessage[]): ChatMessage[] {
-  const byKey = new Map<string, ChatMessage>();
-  const historySeqs = new Set<string>();
-  for (const item of history) {
-    byKey.set(item.key, item);
-  }
-  const sorted: ChatMessage[] = [];
-  const msgIds = new Set<string>();
-  for (const item of [...byKey.values()].sort((a, b) => seqOf(a) - seqOf(b) || a.time - b.time)) {
+  const seenKeys = new Set<string>();
+  const seenMsgIds = new Set<string>();
+  const seenSeqs = new Set<string>();
+  const accept = (item: ChatMessage) => {
+    if (item.key && seenKeys.has(item.key)) return false;
+    if (item.msgId && seenMsgIds.has(item.msgId)) return false;
     const sk = seqKey(item);
-    if (sk && historySeqs.has(sk)) continue;
-    if (sk) historySeqs.add(sk);
-    if (item.msgId) msgIds.add(item.msgId);
-    sorted.push(item);
-  }
-  const tail = live.filter((item) => {
-    if (byKey.has(item.key)) return false;
-    if (item.msgId && msgIds.has(item.msgId)) return false;
-    const sk = seqKey(item);
-    return !(sk && historySeqs.has(sk));
-  });
-  // 实时条目内部也按 (session_id, msg_seq) 去重
-  const seenLiveSeqs = new Set<string>();
-  const dedupedTail = tail.filter((item) => {
-    const sk = seqKey(item);
-    if (!sk) return true;
-    if (historySeqs.has(sk) || seenLiveSeqs.has(sk)) return false;
-    seenLiveSeqs.add(sk);
+    if (sk && seenSeqs.has(sk)) return false;
+    if (item.key) seenKeys.add(item.key);
+    if (item.msgId) seenMsgIds.add(item.msgId);
+    if (sk) seenSeqs.add(sk);
     return true;
-  });
-  const combined = [...sorted, ...dedupedTail];
+  };
+  const combined: ChatMessage[] = [];
+  for (const item of history) {
+    if (accept(item)) combined.push(item);
+  }
+  // 实时流同样按稳定 key、msgId、(session_id,msg_seq) 三重去重，
+  // 防止切换/刷新会话或延迟回推与历史页重叠。
+  for (const item of live) {
+    if (accept(item)) combined.push(item);
+  }
+  // 有 seq 的按 msg_seq 升序；本端发送中（无 seq）的条目排在末尾。
+  combined.sort((a, b) => seqOf(a) - seqOf(b) || a.time - b.time);
   // 撤回控制消息出现时，被撤回的原消息不再展示，只保留“消息已撤回”系统行；
   // 只有原消息本身带 recalled=true（且当前页没有控制消息）时也显示占位。
   const recalledTargets = new Set<string>();

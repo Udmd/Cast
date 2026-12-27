@@ -34,13 +34,20 @@ export interface DeleteUp {
   client_msg_id: string;
 }
 
+/** 聊天室加入上行帧：首次进入/断线重连后都要重新订阅房间 */
+export interface ChatroomJoinUp {
+  type: 'chatroom_join';
+  room_id: number;
+  client_msg_id?: string;
+}
+
 /** 正在输入上行帧：不占序号、不落盘、无需 ACK */
 export interface TypingUp {
   type: 'typing';
   session_id: string;
 }
 
-export type UpstreamFrame = SingleChatUp | GroupChatUp | RecallUp | DeleteUp;
+export type UpstreamFrame = SingleChatUp | GroupChatUp | RecallUp | DeleteUp | ChatroomJoinUp;
 
 /* ---------- 下行帧 ---------- */
 

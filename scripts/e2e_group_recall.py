@@ -159,7 +159,13 @@ def main() -> int:
         err is None and secret in json.dumps(msgs, ensure_ascii=False),
         (err, msgs),
     )
-    check.ok("offline member unread = 1", unread(http, offline["token"], sid) == 1)
+    # unread 只认已落盘水位，等 Persist 追上这条消息。
+    deadline = time.time() + 5
+    off_unread = unread(http, offline["token"], sid)
+    while off_unread < 1 and time.time() < deadline:
+        time.sleep(0.1)
+        off_unread = unread(http, offline["token"], sid)
+    check.ok("offline member unread = 1", off_unread == 1, off_unread)
 
     # 2. 群主撤回
     rc_id = f"grc-recall-{suffix}"

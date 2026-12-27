@@ -158,7 +158,8 @@ using detail::finish_json;
 
 HttpApiServer::HttpApiServer(uint16_t port, Deps deps, const Config& config)
     : deps_(deps),
-      conversations_(deps.redis, deps.messages, config.session_recent_keep),
+      conversations_(deps.redis, deps.messages, config.session_recent_keep,
+                     deps.sessions, deps.states),
       sync_max_messages_(config.sync_max_messages > 0 ? config.sync_max_messages : 100),
       group_max_members_(config.group_max_members > 0 ? config.group_max_members : 500),
       seq_lease_batch_(config.seq_lease_batch > 0 ? config.seq_lease_batch : 100),

@@ -28,6 +28,7 @@ namespace zvcast {
 //   hotmsg:<sid>          STRING  多行 "seq\tMessage JSON"（热窗口，按 seq 升序）
 //   hot:user:<uid>        ZSET    score=最近活跃毫秒，member=session_id（发现热会话）
 //   read:<uid>            HASH    session_id→read_seq 读缓存（含 _loaded 标记）
+//   read_seq:{sid}:uid:{uid} STRING 单会话已读游标缓存（Lua 单调递增）
 //   hidden:<uid>          HASH    "session_id:msg_seq"→1 仅自己删除集合缓存（含 _loaded）
 //   admin:<uid>           STRING  登录时写入的管理员标记
 //   idemp:{uid}:{cid}     HASH    消息幂等状态机（CLAIMED / PREPARED / DONE）
@@ -133,6 +134,17 @@ class RedisStore {
     co::Task<int64_t> IncrSessionSeq(SeriesWork* cur, std::string session_id);
     // GET session:<sid>:seq（不存在返回 0）。
     co::Task<int64_t> GetSessionSeq(SeriesWork* cur, std::string session_id);
+    // 当前已发出最大序号：nullopt=Redis 出错；0=key 不存在（无计数器）。
+    co::Task<std::optional<int64_t>> PeekSessionIssuedSeq(
+        SeriesWork* cur, std::string session_id);
+
+    // 单会话已读游标缓存 read_seq:{sid}:uid:{uid}；nullopt=未命中或出错。
+    co::Task<std::optional<int64_t>> GetReadSeqCache(
+        SeriesWork* cur, std::string session_id, int64_t user_id);
+    // Lua 保证只升不降；返回最终生效值，nullopt=Redis 出错。
+    co::Task<std::optional<int64_t>> SetReadSeqMonotonic(
+        SeriesWork* cur, std::string session_id, int64_t user_id,
+        int64_t read_seq);
 
     // 写入/删除近期消息窗口 ZSET（同 msg_seq 覆盖旧成员）。
     co::Task<bool> AddRecentMessage(SeriesWork* cur, std::string session_id,

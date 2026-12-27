@@ -66,7 +66,12 @@ def main() -> int:
     wb.recv_until(lambda o: isinstance(o, dict) and o.get("msg_id") == (ack or {}).get("msg_id"))
 
     seq_before = get_seq(args.redis_host, args.redis_port, args.redis_db, sid)
+    # unread 口径只认已落盘水位，先等这条消息被 Persist 追上再比较前后不变。
     alice_unread_before = unread(http, alice["token"], sid)
+    deadline = time.time() + 5
+    while alice_unread_before < 1 and time.time() < deadline:
+        time.sleep(0.1)
+        alice_unread_before = unread(http, alice["token"], sid)
     # bob 将消息标为已读到 seq
     st, mr = http.post(
         "/api/session/mark_read",

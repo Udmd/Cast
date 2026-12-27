@@ -192,6 +192,32 @@ return {acked, upper}
 )lua";
 std::string HotUserKey(int64_t uid) { return fmt::format("hot:user:{}", uid); }
 std::string ReadCacheKey(int64_t uid) { return fmt::format("read:{}", uid); }
+std::string ReadSeqKey(const std::string& sid, int64_t uid) {
+    return "read_seq:" + sid + ":uid:" + std::to_string(uid);
+}
+
+// 单会话已读游标只升不降：key 不存在时初始化，否则仅当新值更大才覆盖。
+constexpr const char* kReadSeqSetScript = R"lua(
+local key = KEYS[1]
+local val = tonumber(ARGV[1])
+if not val or val < 0 then
+  return {0, 0}
+end
+local raw = redis.call('GET', key)
+local cur = nil
+if raw then
+  cur = tonumber(raw)
+end
+if not cur then
+  redis.call('SET', key, tostring(val))
+  return {1, val}
+end
+if val > cur then
+  redis.call('SET', key, tostring(val))
+  return {1, val}
+end
+return {1, cur}
+)lua";
 std::string AdminKey(int64_t uid) { return fmt::format("admin:{}", uid); }
 std::string LoginFailAccountKey(const std::string& account) {
     return "login:fail:acct:" + account;
@@ -704,6 +730,17 @@ co::Task<int64_t> RedisStore::GetSessionSeq(SeriesWork* cur,
     co_return ReplyInt(r.reply);
 }
 
+co::Task<std::optional<int64_t>> RedisStore::PeekSessionIssuedSeq(
+    SeriesWork* cur, std::string session_id) {
+    if (session_id.empty()) co_return int64_t{0};
+    const Cmd cmd{"GET", {SeqKey(session_id)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok) co_return std::nullopt;
+    if (r.reply.is_nil()) co_return int64_t{0};
+    const int64_t seq = ReplyInt(r.reply);
+    co_return seq > 0 ? seq : 0;
+}
+
 co::Task<int64_t> RedisStore::IncrSessionSeq(SeriesWork* cur,
                                              std::string session_id) {
     const Cmd cmd{"INCR", {SeqKey(session_id)}};
@@ -1044,6 +1081,32 @@ co::Task<bool> RedisStore::SetReadCache(SeriesWork* cur, int64_t user_id,
                    std::to_string(read_seq)}};
     const CmdResult r = co_await Exec(cur, &cmd);
     co_return r.ok;
+}
+
+co::Task<std::optional<int64_t>> RedisStore::GetReadSeqCache(
+    SeriesWork* cur, std::string session_id, int64_t user_id) {
+    if (session_id.empty() || user_id <= 0) co_return std::nullopt;
+    const Cmd cmd{"GET", {ReadSeqKey(session_id, user_id)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || r.reply.is_nil()) co_return std::nullopt;
+    co_return ReplyInt(r.reply);
+}
+
+co::Task<std::optional<int64_t>> RedisStore::SetReadSeqMonotonic(
+    SeriesWork* cur, std::string session_id, int64_t user_id,
+    int64_t read_seq) {
+    if (session_id.empty() || user_id <= 0) co_return std::nullopt;
+    if (read_seq < 0) read_seq = 0;
+    const Cmd cmd{"EVAL",
+                  {kReadSeqSetScript, "1", ReadSeqKey(session_id, user_id),
+                   std::to_string(read_seq)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    if (!r.ok || !r.reply.is_array() || r.reply.size() < 2) co_return std::nullopt;
+    const int64_t ok = r.reply[0].is_integer() ? r.reply[0].integer()
+                                               : ReplyInt(r.reply[0]);
+    if (ok != 1) co_return std::nullopt;
+    co_return r.reply[1].is_integer() ? r.reply[1].integer()
+                                      : ReplyInt(r.reply[1]);
 }
 
 

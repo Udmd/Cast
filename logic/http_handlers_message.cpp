@@ -247,50 +247,34 @@ co::Task<void> HttpApiServer::handleMarkRead(RequestContextPtr ctx) {
     }
 
     SeriesWork* series = request_series(ctx);
-    auto [old_ok, old_read, old_err] =
-        co_await co::Await<bool, int64_t, std::string>([&](auto done) {
-            deps_.states->GetReadSeq(series, user_id, session_id,
-                                     std::move(done));
-        });
-    if (!old_ok) {
-        finish_error(ctx, 500, fmt::format("get read_seq failed: {}", old_err));
+    auto marked = co_await conversations_.MarkRead(series, user_id, session_id,
+                                                   read_seq);
+    if (!marked.ok) {
+        finish_error(ctx, 500, fmt::format("mark read failed: {}", marked.err));
         co_return;
     }
-    // 游标只升不降：没变化就不更新、也不推 read_sync。
-    if (read_seq <= old_read) {
+    // 游标只升不降：夹紧后无变化就不更新、也不推 read_sync。
+    if (!marked.changed) {
         finish_json(ctx, 0, "ok");
         co_return;
     }
+    const int64_t effective_read_seq = marked.read_seq;
+    // 兼容旧 /api/sync 读缓存（read:<uid>）；新未读路径读
+    // read_seq:{sid}:uid:{uid}，由 ConversationStore::MarkRead 已同步。
+    co_await deps_.redis->SetReadCache(series, user_id, session_id,
+                                       effective_read_seq);
 
-    auto [ok, err] = co_await co::Await<bool, std::string>([&](auto done) {
-        deps_.states->UpsertReadSeq(series, user_id, session_id, read_seq,
-                                    std::move(done));
-    });
-    if (!ok) {
-        finish_error(ctx, 500, fmt::format("mark read failed: {}", err));
-        co_return;
+    int64_t unread = 0;
+    auto unread_res = co_await conversations_.GetUnread(
+        series, user_id, session_id, join_seq);
+    if (unread_res.ok) {
+        unread = unread_res.unread;
+    } else {
+        LOG_WARN("GetUnread after mark_read failed session={} uid={} err={}",
+                 session_id, user_id, unread_res.err);
     }
-    // 同步更新 Redis 读缓存（失败不影响 MySQL 权威值，下次 sync 会回源）。
-    co_await deps_.redis->SetReadCache(series, user_id, session_id, read_seq);
 
     // 已读游标变化推给本人全部连接（其它端据此清零未读）。
-    int64_t persisted = 0;
-    auto [sok, session, serr] =
-        co_await co::Await<bool, Session, std::string>([&](auto done) {
-            deps_.sessions->GetSessionById(series, session_id, std::move(done));
-        });
-    (void)serr;
-    if (sok) persisted = session.last_msg_seq;
-    const int64_t hot_latest =
-        co_await deps_.redis->GetHotLatest(series, session_id);
-    const int64_t latest = std::max(persisted, hot_latest);
-    const int64_t effective_read = std::max(read_seq, join_seq);
-    int64_t unread =
-        latest > effective_read ? latest - effective_read : 0;
-    const int64_t special = co_await deps_.redis->CountSpecialSeqsAfter(
-        series, session_id, effective_read);
-    if (special > 0) unread = std::max<int64_t>(0, unread - special);
-
     if (deps_.producer) {
         PushToCometRequest record;
         record.set_kind(PUSH_KIND_READ_SYNC);
@@ -298,7 +282,7 @@ co::Task<void> HttpApiServer::handleMarkRead(RequestContextPtr ctx) {
         auto* rs = record.mutable_read_sync();
         rs->set_user_id(user_id);
         rs->set_session_id(session_id);
-        rs->set_read_seq(read_seq);
+        rs->set_read_seq(effective_read_seq);
         rs->set_unread(unread);
         record.add_targets()->set_user_id(user_id);
         std::string payload;
@@ -328,7 +312,7 @@ co::Task<void> HttpApiServer::handleMarkRead(RequestContextPtr ctx) {
             auto* rr = receipt.mutable_read_receipt();
             rr->set_reader(user_id);
             rr->set_session_id(session_id);
-            rr->set_read_seq(read_seq);
+            rr->set_read_seq(effective_read_seq);
             receipt.add_targets()->set_user_id(peer_id);
             std::string receipt_payload;
             if (receipt.SerializeToString(&receipt_payload)) {
@@ -380,7 +364,7 @@ co::Task<void> HttpApiServer::handleDeleteMessage(RequestContextPtr ctx) {
 }
 
 // 未读 = max(persisted - read_seq, 0)。persisted 是 session.last_msg_seq（已落盘水位），
-// 刚发出还在 Kafka 里的号不计。会话列表逐个调用这个接口（N+1，缺口 G8）。
+// 刚发出还在 Kafka 里的号不计。读游标优先读 Redis read_seq:{sid}:uid:{uid}。
 co::Task<void> HttpApiServer::handleUnread(RequestContextPtr ctx) {
     const int64_t user_id = co_await Authenticate(ctx);
     if (user_id <= 0) co_return;
@@ -394,33 +378,15 @@ co::Task<void> HttpApiServer::handleUnread(RequestContextPtr ctx) {
     }
 
     SeriesWork* series = request_series(ctx);
-    auto [rok, read_seq, rerr] =
-        co_await co::Await<bool, int64_t, std::string>([&](auto done) {
-            deps_.states->GetReadSeq(series, user_id, session_id, std::move(done));
-        });
-    if (!rok) {
-        finish_error(ctx, 500, fmt::format("get read_seq failed: {}", rerr));
+    auto result = co_await conversations_.GetUnread(series, user_id,
+                                                    session_id, join_seq);
+    if (!result.ok) {
+        finish_error(ctx, 500,
+                     fmt::format("get unread failed: {}", result.err));
         co_return;
     }
-    // 会话行还不存在（第一条消息没落盘）时 ok=false，按 persisted=0 处理。
-    auto [sok, session, serr] =
-        co_await co::Await<bool, Session, std::string>([&](auto done) {
-            deps_.sessions->GetSessionById(series, session_id, std::move(done));
-        });
-    (void)serr;
-    int64_t latest = sok ? session.last_msg_seq : 0;
-    // 与 /api/sync 口径一致：ACK 后未落盘的消息也从热窗口计入，避免未读抖动。
-    const int64_t hot_latest = co_await deps_.redis->GetHotLatest(series, session_id);
-    if (hot_latest > latest) latest = hot_latest;
-    const int64_t effective_read = std::max(read_seq, join_seq);
-    int64_t unread =
-        latest > effective_read ? latest - effective_read : 0;
-    // 撤回控制消息与被撤回的原消息不计入未读。
-    const int64_t special = co_await deps_.redis->CountSpecialSeqsAfter(
-        series, session_id, effective_read);
-    if (special > 0) unread = std::max<int64_t>(0, unread - special);
     JsonObj data;
-    data.I64("unread", unread);
+    data.I64("unread", result.unread);
     finish_json(ctx, 0, "ok", data.Dump());
 }
 
