@@ -6,32 +6,40 @@
 
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
+
+namespace protocol {
+class RedisValue;
+}
 
 namespace zvcast {
 
 // 单机 Redis，走 workflow WFRedisTask。全部接口是协程：任务挂在调用方 series 上，
 // 调用方当场 co_await。请求路径禁止 WaitGroup.wait；只有 Init 在主线程同步 PING。
 //
-// key：
-//   token:<token>         STRING  登录态 → uid，带 TTL
-//   route:<uid>           HASH    conn_id → comet_id（没有租约：Comet 崩溃会留脏路由，见 G5）
-//   session:<sid>:seq     STRING  会话已发出的最大序号（INCR 发号）
-//   session:<sid>:ceil    STRING  MySQL 已持久预留的号段上界；seq 到顶后 Logic
-//                                 先向 MySQL 预租新号段再推进 ceil
-//   session:<sid>:recent  ZSET    score=msg_seq，member=序列化 ChatMessage（近期消息窗口）
-//   session:<sid>:recent_acked STRING Job 已落盘最大 msg_seq（按水位安全裁窗）
-//   hotmsg:<sid>          STRING  多行 "seq\tMessage JSON"（热窗口，按 seq 升序）
-//   hot:user:<uid>        ZSET    score=最近活跃毫秒，member=session_id（发现热会话）
-//   read:<uid>            HASH    session_id→read_seq 读缓存（含 _loaded 标记）
-//   read_seq:{sid}:uid:{uid} STRING 单会话已读游标缓存（Lua 单调递增）
-//   hidden:<uid>          HASH    "session_id:msg_seq"→1 仅自己删除集合缓存（含 _loaded）
-//   admin:<uid>           STRING  登录时写入的管理员标记
-//   idemp:{uid}:{cid}     HASH    消息幂等状态机（CLAIMED / PREPARED / DONE）
+// key（统一带 {...} Hash Tag，同一 Lua 内所有 key 共享同一个 tag）：
+//   token:{<token>}             STRING  登录态 → uid，带 TTL
+//   route:{<uid>}:conns         HASH    conn_id → comet_id（无租约，见 G5）
+//   route:{<uid>}:comets        STRING  去重后的 comet_id 列表（逗号分隔）
+//   session:{<sid>}:seq         STRING  已发出最大序号
+//   session:{<sid>}:ceil        STRING  MySQL 已持久预留号段上界
+//   session:{<sid>}:recent      ZSET    score=msg_seq，member=序列化 ChatMessage
+//   session:{<sid>}:recent_acked STRING Job 已落盘最大 msg_seq
+//   hotmsg:{<sid>}              STRING  多行 "seq\tMessage JSON"
+//   hot:user:{<uid>}            ZSET    score=最近活跃毫秒，member=session_id
+//   read:{<uid>}                HASH    已读游标/隐藏集合/群缓存
+//   read_seq:{<sid>}:uid:<uid>  STRING  单会话已读游标缓存（Lua 单调）
+//   admin:{<uid>}               STRING  管理员标记
+//   special:{<sid>}             ZSET    撤回原/控制序号
+//   recall:user:{<uid>}         SET     有撤回的会话集合
+//   idemp:{<uid>}:<cid>         HASH    消息幂等状态机
 class RedisStore {
    public:
     // ---- 消息幂等状态机 ----
@@ -84,6 +92,8 @@ class RedisStore {
         int db{0};
         int timeout_ms{2000};  // 单次命令收发超时
         int hot_max_messages{500};  // 热窗口单会话容量（0 = 默认 500）
+        // 非空启用原生 Redis Cluster 路由（逗号分隔 host:port）；强制 db=0。
+        std::string cluster_nodes;
     };
 
     RedisStore() = default;
@@ -129,6 +139,10 @@ class RedisStore {
     co::Task<SeqApplyResult> ApplySessionLeaseAndNext(
         SeriesWork* cur, std::string session_id, int64_t previous_high,
         int64_t new_high);
+    // 清空 session:{sid}:seq/ceil（同 tag），用于检测到 Redis 陈旧快照后
+    // 强制从 MySQL reserved_high 重新初始化，绝不从旧号继续。
+    co::Task<bool> ResetSessionSeqState(SeriesWork* cur,
+                                        std::string session_id);
 
     // 兼容旧调用：不做号段门禁的直接 INCR。新代码应走 AllocateSessionSeq。
     co::Task<int64_t> IncrSessionSeq(SeriesWork* cur, std::string session_id);
@@ -300,9 +314,21 @@ class RedisStore {
     // 把花括号列表直接当协程实参传，GCC 11 会 ICE。
     co::Task<CmdResult> Exec(SeriesWork* cur, const Cmd* cmd);
 
+    // Cluster 路由辅助。
+    std::string NodeUrlForKey(const std::string& key) const;
+    bool ApplyClusterSlots(const protocol::RedisValue& value,
+                           const std::string& seed_host);
+
     std::string url_;
     int timeout_ms_{2000};
     int hot_max_messages_{500};  // 热窗口单会话容量
+    bool cluster_mode_{false};
+    std::string redis_password_;
+    std::vector<std::string> seed_urls_;
+    std::vector<std::pair<std::string, int>> seed_nodes_;
+    mutable std::shared_mutex slot_mu_;
+    std::vector<std::string> slot_urls_;
+    std::vector<std::string> master_urls_;
 };
 
 }  // namespace zvcast

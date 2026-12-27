@@ -912,7 +912,7 @@ co::Task<void> LogicHandler::HandleTyping(SeriesWork* series,
                                          : peers->low.value()};
     // 服务端节流：同一会话每用户 3 秒最多转发一次（SET NX EX 原子）。
     const std::string throttle_key =
-        fmt::format("typing:{}:{}", session_id, from.value());
+        fmt::format("typing:{{{}}}:{}", session_id, from.value());
     const bool acquired =
         co_await redis_->TryAcquireThrottle(series, throttle_key, 3);
     if (!acquired) {

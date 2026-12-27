@@ -83,6 +83,14 @@ struct ShutdownWatch {
 
 int RunLogic(const Config& cfg) {
     std::signal(SIGPIPE, SIG_IGN);
+    if (!cfg.redis_cluster_nodes.empty() && cfg.redis_db != 0) {
+        LOG_ERROR("invalid config: redis_cluster_nodes requires redis_db=0 (got {})",
+                  cfg.redis_db);
+        std::fprintf(stderr,
+                     "invalid config: redis_cluster_nodes requires redis_db=0 (got %d)\n",
+                     cfg.redis_db);
+        return 1;
+    }
     InitWorkflowRuntime(cfg.poller_threads, cfg.handler_threads,
                         cfg.compute_threads);
 
@@ -101,6 +109,7 @@ int RunLogic(const Config& cfg) {
     ro.db = cfg.redis_db;
     ro.timeout_ms = cfg.redis_rw_timeout_ms;
     ro.hot_max_messages = cfg.hot_window_max_messages;
+    ro.cluster_nodes = cfg.redis_cluster_nodes;
     if (!redis.Init(ro)) {
         LOG_ERROR("Failed to init Redis");
         return 1;

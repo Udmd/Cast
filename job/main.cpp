@@ -78,6 +78,14 @@ struct ShutdownWatch {
 
 int RunJob(const Config& cfg) {
     std::signal(SIGPIPE, SIG_IGN);
+    if (!cfg.redis_cluster_nodes.empty() && cfg.redis_db != 0) {
+        LOG_ERROR("invalid config: redis_cluster_nodes requires redis_db=0 (got {})",
+                  cfg.redis_db);
+        std::fprintf(stderr,
+                     "invalid config: redis_cluster_nodes requires redis_db=0 (got %d)\n",
+                     cfg.redis_db);
+        return 1;
+    }
     InitWorkflowRuntime(cfg.poller_threads, cfg.handler_threads,
                         cfg.compute_threads);
     JobRunner runner(cfg);

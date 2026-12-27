@@ -27,6 +27,9 @@ struct Config {
     int redis_port{6379};
     std::string redis_password;  // 空 = 无密码
     int redis_db{0};
+    // Redis Cluster 种子节点，逗号分隔 host:port；非空启用原生 Cluster 路由，
+    // 此时强制要求 redis_db == 0。
+    std::string redis_cluster_nodes;
     int redis_rw_timeout_ms{2000};
 
     // ---- MySQL ----

@@ -144,7 +144,7 @@ def main() -> int:
     )
 
     # 重复加入：already_member true，不占序号、不再广播
-    seq_key = f"session:{sid}:seq"
+    seq_key = f"session:{{{sid}}}:seq"
     before = redis_cmd(args.redis_host, args.redis_port, args.redis_db, "GET", seq_key)
     before_seq = int(before) if before not in (None, "") else 0
     st2, join2 = http.post(

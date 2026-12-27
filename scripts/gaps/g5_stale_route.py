@@ -20,7 +20,7 @@ http = gaplib.http_of(args)
 b = register_or_login(http, "gap_g5_b")
 if not b:
     gaplib.env_fail("注册 / 登录测试账号失败，服务起了吗？")
-key = f"route:{b['user_id']}"
+key = f"route:{{{b['user_id']}}}:conns"
 
 
 def redis(*cmd):

@@ -82,7 +82,7 @@ inline std::string MakeIdempOwner() {
 
 inline std::string MakeIdempKey(int64_t user_id,
                                 const std::string& client_msg_id) {
-    return "idemp:" + std::to_string(user_id) + ":" + client_msg_id;
+    return "idemp:{" + std::to_string(user_id) + "}:" + client_msg_id;
 }
 
 // 把完整 ChatMessage 序列化为 packed（失败返回空串）。

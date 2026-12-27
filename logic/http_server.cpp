@@ -326,18 +326,21 @@ std::string HttpApiServer::RateRuleKey(const RequestContextPtr& ctx,
     key += std::to_string(idx);
     key += ':';
     if (rule.scope == HttpRateScope::kIp) {
-        key += "ip:";
+        key += "ip:{";
         key += ctx->client_ip;
+        key += "}";
     } else if (rule.scope == HttpRateScope::kUser) {
         if (user_id > 0) {
-            key += "u:";
+            key += "u:{";
             key += std::to_string(user_id);
+            key += "}";
         } else {
-            key += "anon:";
+            key += "anon:{";
             key += ctx->client_ip;
+            key += "}";
         }
     } else {
-        key += "if";
+        key += "{if}";
     }
     return key;
 }

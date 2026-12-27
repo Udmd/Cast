@@ -196,7 +196,7 @@ def main() -> int:
     )
 
     # 重复邀请已在群成员：不产生新通告、不占序号
-    seq_key = f"session:{sid}:seq"
+    seq_key = f"session:{{{sid}}}:seq"
     before_raw = redis_cmd(args.redis_host, args.redis_port, args.redis_db, "GET", seq_key)
     before_seq = int(before_raw) if before_raw not in (None, "") else 0
     st, dup = http.post(

@@ -21,7 +21,7 @@ from zvclient import (
 
 
 def get_seq(redis_host: str, redis_port: int, redis_db: int, sid: str) -> int:
-    v = redis_cmd(redis_host, redis_port, redis_db, "GET", f"session:{sid}:seq")
+    v = redis_cmd(redis_host, redis_port, redis_db, "GET", f"session:{{{sid}}}:seq")
     return int(v) if v is not None else 0
 
 

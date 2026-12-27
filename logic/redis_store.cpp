@@ -5,10 +5,15 @@
 #include <cctype>
 #include <coroutine>
 #include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <sstream>
+#include <strings.h>
 #include <utility>
 
 #include "logging.h"
 #include "recent_window.h"
+#include "redis_slot.h"
 #include "wf_runtime.h"
 #include "workflow/RedisMessage.h"
 #include "workflow/WFFacilities.h"
@@ -78,12 +83,18 @@ end
 return 1
 )lua";
 
-std::string TokenKey(const std::string& token) { return "token:" + token; }
-std::string RouteKey(int64_t uid) { return fmt::format("route:{}", uid); }
-std::string RouteCometKey(int64_t uid) { return fmt::format("routecomet:{}", uid); }
-std::string SeqKey(const std::string& sid) { return "session:" + sid + ":seq"; }
+std::string TokenKey(const std::string& token) {
+    return "token:{" + token + "}";
+}
+std::string RouteKey(int64_t uid) {
+    return "route:{" + std::to_string(uid) + "}:conns";
+}
+std::string RouteCometKey(int64_t uid) {
+    return "route:{" + std::to_string(uid) + "}:comets";
+}
+std::string SeqKey(const std::string& sid) { return "session:{" + sid + "}:seq"; }
 std::string SeqCeilKey(const std::string& sid) {
-    return "session:" + sid + ":ceil";
+    return "session:{" + sid + "}:ceil";
 }
 
 // 号段内发号：KEYS[1]=seq, KEYS[2]=ceil。
@@ -146,12 +157,19 @@ if seq < ceil then
 end
 return {0, seq}
 )lua";
-std::string HotKey(const std::string& sid) { return "hotmsg:" + sid; }
+// 陈旧 Redis 快照自救：删除同 tag 的 seq/ceil，下次预租会从 MySQL
+// reserved_high 之后初始化，绝不复用已落盘/已发号段。
+constexpr const char* kSeqResetScript = R"lua(
+redis.call('DEL', KEYS[1], KEYS[2])
+return 1
+)lua";
+
+std::string HotKey(const std::string& sid) { return "hotmsg:{" + sid + "}"; }
 std::string RecentKey(const std::string& sid) {
-    return "session:" + sid + ":recent";
+    return "session:{" + sid + "}:recent";
 }
 std::string RecentAckedKey(const std::string& sid) {
-    return "session:" + sid + ":recent_acked";
+    return "session:{" + sid + "}:recent_acked";
 }
 
 // 写近期窗口：同 msg_seq 先删旧成员再 ZADD，保证覆盖旧内容。
@@ -190,10 +208,14 @@ if upper > 0 then
 end
 return {acked, upper}
 )lua";
-std::string HotUserKey(int64_t uid) { return fmt::format("hot:user:{}", uid); }
-std::string ReadCacheKey(int64_t uid) { return fmt::format("read:{}", uid); }
+std::string HotUserKey(int64_t uid) {
+    return "hot:user:{" + std::to_string(uid) + "}";
+}
+std::string ReadCacheKey(int64_t uid) {
+    return "read:{" + std::to_string(uid) + "}";
+}
 std::string ReadSeqKey(const std::string& sid, int64_t uid) {
-    return "read_seq:" + sid + ":uid:" + std::to_string(uid);
+    return "read_seq:{" + sid + "}:uid:" + std::to_string(uid);
 }
 
 // 单会话已读游标只升不降：key 不存在时初始化，否则仅当新值更大才覆盖。
@@ -218,27 +240,29 @@ if val > cur then
 end
 return {1, cur}
 )lua";
-std::string AdminKey(int64_t uid) { return fmt::format("admin:{}", uid); }
+std::string AdminKey(int64_t uid) {
+    return "admin:{" + std::to_string(uid) + "}";
+}
 std::string LoginFailAccountKey(const std::string& account) {
-    return "login:fail:acct:" + account;
+    return "login:fail:acct:{" + account + "}";
 }
 std::string LoginLockAccountKey(const std::string& account) {
-    return "login:lock:acct:" + account;
+    return "login:lock:acct:{" + account + "}";
 }
 std::string LoginFailIpKey(const std::string& ip) {
-    return "login:fail:ip:" + ip;
+    return "login:fail:ip:{" + ip + "}";
 }
 std::string LoginLockIpKey(const std::string& ip) {
-    return "login:lock:ip:" + ip;
+    return "login:lock:ip:{" + ip + "}";
 }
 std::string SpecialSeqKey(const std::string& sid) {
-    return "special:" + sid;
+    return "special:{" + sid + "}";
 }
 std::string RecallUserKey(int64_t uid) {
-    return fmt::format("recall:user:{}", uid);
+    return "recall:user:{" + std::to_string(uid) + "}";
 }
 std::string IdempKey(int64_t uid, const std::string& client_msg_id) {
-    return "idemp:" + std::to_string(uid) + ":" + client_msg_id;
+    return "idemp:{" + std::to_string(uid) + "}:" + client_msg_id;
 }
 
 // 消息幂等 Claim：KEYS[1]=idemp:{uid}:{cid}
@@ -311,9 +335,8 @@ return 0
 
 constexpr int64_t kHotMaxSessions = 2048;
 
-// 热窗口写：KEYS[1]=hotmsg:<sid>, KEYS[2]/[3]=hot:user:<uid1>/<uid2>
-// ARGV: 1=msg_seq, 2=消息 JSON, 3=hot_max, 4=now_ms, 5=session_id, 6=user_max
-// 单 key 字符串里按 seq 升序存 "seq\tjson" 行，读侧用一次 MGET 批量取。
+// 热窗口写：KEYS[1]=hotmsg:{sid}（单 key Lua；用户热会话索引另用单 key Lua）
+// ARGV: 1=msg_seq, 2=消息 JSON, 3=hot_max
 constexpr const char* kHotAddScript = R"lua(
 local key = KEYS[1]
 local seq = tonumber(ARGV[1])
@@ -360,18 +383,19 @@ if maxn > 0 and #lines > maxn then
   lines = trimmed
 end
 redis.call('SET', key, table.concat(lines, '\n'))
-local now = ARGV[4]
-local sid = ARGV[5]
-local umax = tonumber(ARGV[6])
-if KEYS[2] ~= '' then
-  redis.call('ZADD', KEYS[2], now, sid)
-  redis.call('ZREMRANGEBYRANK', KEYS[2], 0, -(umax + 1))
-end
-if KEYS[3] ~= '' and KEYS[3] ~= KEYS[2] then
-  redis.call('ZADD', KEYS[3], now, sid)
-  redis.call('ZREMRANGEBYRANK', KEYS[3], 0, -(umax + 1))
-end
 return #lines
+)lua";
+
+// 用户热会话索引：KEYS[1]=hot:user:{uid}（单 key）
+// ARGV[1]=now_ms, ARGV[2]=session_id, ARGV[3]=user_max
+constexpr const char* kHotUserTouchScript = R"lua(
+local key = KEYS[1]
+local now = ARGV[1]
+local sid = ARGV[2]
+local umax = tonumber(ARGV[3])
+redis.call('ZADD', key, now, sid)
+redis.call('ZREMRANGEBYRANK', key, 0, -(umax + 1))
+return 1
 )lua";
 
 // 热窗口撤回替换：KEYS[1]=hotmsg:<sid>，ARGV: 1=seq, 2=recalled JSON, 3=hot_max。
@@ -462,34 +486,30 @@ redis.call('PEXPIRE', key, ttl)
 return {allowed, retry}
 )lua";
 
-// 登录失败计数 + 锁定：KEYS[1]/[2]=fail acct/ip，KEYS[3]/[4]=lock acct/ip
+// 登录失败计数 + 锁定（单维度，同一 hash tag）：
+// KEYS[1]=fail key, KEYS[2]=lock key
 // ARGV[1]=fail_max, ARGV[2]=lock_seconds, ARGV[3]=lock_until_ms
+// 账号与 IP 两个维度由 Exec 拆成两次串行调用（不同 hash tag 不能放同一 Lua）。
 constexpr const char* kLoginFailureScript = R"lua(
-local function bump(fail_key, lock_key)
-  local n = redis.call('INCR', fail_key)
-  if n == 1 then
-    redis.call('EXPIRE', fail_key, tonumber(ARGV[2]))
-  end
-  if n >= tonumber(ARGV[1]) then
-    redis.call('SET', lock_key, ARGV[3], 'EX', ARGV[2])
-    redis.call('DEL', fail_key)
-  end
-  return n
+local fail_key = KEYS[1]
+local lock_key = KEYS[2]
+local n = redis.call('INCR', fail_key)
+if n == 1 then
+  redis.call('EXPIRE', fail_key, tonumber(ARGV[2]))
 end
-bump(KEYS[1], KEYS[3])
-bump(KEYS[2], KEYS[4])
-return 1
+if n >= tonumber(ARGV[1]) then
+  redis.call('SET', lock_key, ARGV[3], 'EX', ARGV[2])
+  redis.call('DEL', fail_key)
+end
+return n
 )lua";
 
-// 撤回序号登记：KEYS[1]=special:<sid>, KEYS[2..n]=recall:user:<uid>（单聊 2 个，群聊为全体成员）
-// ARGV[1]=target_seq, ARGV[2]=control_seq, ARGV[3]=session_id
+// 撤回序号登记：KEYS[1]=special:{sid}（单 key Lua）
+// ARGV[1]=target_seq, ARGV[2]=control_seq
 constexpr const char* kRecordRecallScript = R"lua(
 local special = KEYS[1]
 redis.call('ZADD', special, ARGV[1], ARGV[1])
 redis.call('ZADD', special, ARGV[2], ARGV[2])
-for i = 2, #KEYS do
-  redis.call('SADD', KEYS[i], ARGV[3])
-end
 return 1
 )lua";
 
@@ -537,29 +557,304 @@ int64_t ReplyInt(const RedisReply& reply) {
     }
 }
 
-}  // namespace
+std::string TrimCopy(const std::string& s) {
+    const size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return {};
+    const size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
 
-bool RedisStore::Init(const Options& opt) {
-    InitWorkflowRuntime();
-    url_ = MakeRedisUrl(opt.host, opt.port, opt.password, opt.db);
-    timeout_ms_ = opt.timeout_ms > 0 ? opt.timeout_ms : 2000;
-    hot_max_messages_ = opt.hot_max_messages > 0 ? opt.hot_max_messages : 500;
+bool ParseHostPort(const std::string& text, std::string* host, int* port) {
+    if (!host || !port) return false;
+    std::string hp = TrimCopy(text);
+    const size_t colon = hp.rfind(':');
+    if (colon == std::string::npos || colon == 0 ||
+        colon + 1 >= hp.size()) {
+        return false;
+    }
+    std::string h = hp.substr(0, colon);
+    if (h.size() >= 2 && h.front() == '[' && h.back() == ']') {
+        h = h.substr(1, h.size() - 2);
+    }
+    int p = 0;
+    try {
+        size_t idx = 0;
+        p = std::stoi(hp.substr(colon + 1), &idx);
+        if (idx != hp.size() - colon - 1 || p <= 0 || p > 65535) return false;
+    } catch (...) {
+        return false;
+    }
+    if (h.empty()) return false;
+    *host = h;
+    *port = p;
+    return true;
+}
 
-    // 启动期唯一允许的同步等待：PING 通了才算就绪。
+bool ParseClusterNodes(const std::string& spec, const std::string& password,
+                       std::vector<std::pair<std::string, int>>* nodes,
+                       std::vector<std::string>* urls) {
+    if (!nodes || !urls) return false;
+    std::stringstream ss(spec);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        item = TrimCopy(item);
+        if (item.empty()) continue;
+        if (item.rfind("redis://", 0) == 0) item = item.substr(8);
+        std::string host;
+        int port = 0;
+        if (!ParseHostPort(item, &host, &port)) {
+            LOG_ERROR("invalid redis cluster node '{}'", item);
+            return false;
+        }
+        nodes->emplace_back(host, port);
+        urls->push_back(MakeRedisUrl(host, port, password, 0));
+    }
+    return !nodes->empty();
+}
+
+bool SyncRedisCommand(const std::string& url, const std::string& cmd,
+                      const std::vector<std::string>& params, int timeout_ms,
+                      protocol::RedisValue* out) {
     WFFacilities::WaitGroup wg(1);
     bool ok = false;
-    auto* task = WFTaskFactory::create_redis_task(url_, 1, [&](WFRedisTask* t) {
-        protocol::RedisValue v;
-        if (t->get_state() == WFT_STATE_SUCCESS) t->get_resp()->get_result(v);
-        ok = t->get_state() == WFT_STATE_SUCCESS && !v.is_error();
+    protocol::RedisValue value;
+    auto* task = WFTaskFactory::create_redis_task(url, 1, [&](WFRedisTask* t) {
+        if (t->get_state() == WFT_STATE_SUCCESS) {
+            t->get_resp()->get_result(value);
+        }
+        ok = t->get_state() == WFT_STATE_SUCCESS && !value.is_error();
         wg.done();
     });
-    task->get_req()->set_request("PING", {});
-    task->set_receive_timeout(timeout_ms_);
-    task->set_send_timeout(timeout_ms_);
+    task->get_req()->set_request(cmd, params);
+    task->set_receive_timeout(timeout_ms);
+    task->set_send_timeout(timeout_ms);
     task->start();
     wg.wait();
     if (!ok) {
+        if (!value.is_error()) {
+            LOG_ERROR("Redis sync command failed cmd={} url={}", cmd, url);
+        } else {
+            LOG_ERROR("Redis sync command error cmd={} url={}: {}", cmd, url,
+                      value.string_value());
+        }
+        return false;
+    }
+    if (out) *out = std::move(value);
+    return true;
+}
+
+std::vector<const char*> AllLuaScripts() {
+    return {kRouteAddScript,
+            kRouteRemoveScript,
+            kSeqTryNextScript,
+            kSeqApplyLeaseScript,
+            kSeqResetScript,
+            kRecentAddScript,
+            kRecentAckTrimScript,
+            kReadSeqSetScript,
+            kIdempClaimScript,
+            kIdempPrepareScript,
+            kIdempCompleteScript,
+            kIdempAbortScript,
+            kHotAddScript,
+            kHotUserTouchScript,
+            kHotRecallScript,
+            kRateLimitScript,
+            kLoginFailureScript,
+            kRecordRecallScript};
+}
+
+std::string KeyForExecCommand(const std::string& name,
+                              const std::vector<std::string>& params) {
+    if (params.empty()) return {};
+    if (strcasecmp(name.c_str(), "EVAL") == 0 ||
+        strcasecmp(name.c_str(), "EVALSHA") == 0) {
+        if (params.size() < 3) return {};
+        int numkeys = 0;
+        try {
+            size_t idx = 0;
+            numkeys = std::stoi(params[1], &idx);
+            if (idx != params[1].size()) return {};
+        } catch (...) {
+            return {};
+        }
+        if (numkeys <= 0) return {};
+        return params[2];
+    }
+    return params[0];
+}
+
+// 解析 Redis Cluster 重定向错误："MOVED <slot> <host:port>" / "ASK ..."
+bool ParseRedirectError(const std::string& raw, bool* ask, int* slot,
+                        std::string* hostport) {
+    if (!ask || !slot || !hostport) return false;
+    std::string err = TrimCopy(raw);
+    if (!err.empty() && err[0] == '-') err = TrimCopy(err.substr(1));
+    if (strncasecmp(err.c_str(), "ASK ", 4) == 0) {
+        *ask = true;
+        err = TrimCopy(err.substr(4));
+    } else if (strncasecmp(err.c_str(), "MOVED ", 6) == 0) {
+        *ask = false;
+        err = TrimCopy(err.substr(6));
+    } else {
+        return false;
+    }
+    std::stringstream ss(err);
+    std::string slot_text;
+    std::string hp;
+    if (!(ss >> slot_text >> hp)) return false;
+    try {
+        size_t idx = 0;
+        const int s = std::stoi(slot_text, &idx);
+        if (idx != slot_text.size() || s < 0 || s >= kRedisClusterSlots) {
+            return false;
+        }
+        *slot = s;
+    } catch (...) {
+        return false;
+    }
+    *hostport = hp;
+    return true;
+}
+
+int RedisValueToInt(const protocol::RedisValue& v) {
+    if (v.is_int()) return static_cast<int>(v.int_value());
+    if (v.is_string()) {
+        try {
+            return std::stoi(v.string_value());
+        } catch (...) {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+}  // namespace
+
+bool RedisStore::ApplyClusterSlots(const protocol::RedisValue& value,
+                                   const std::string& seed_host) {
+    if (!value.is_array() || value.arr_size() == 0) return false;
+    std::vector<std::string> next(kRedisClusterSlots);
+    std::vector<std::string> masters;
+    size_t covered = 0;
+    for (size_t i = 0; i < value.arr_size(); ++i) {
+        const protocol::RedisValue& entry = value[i];
+        if (!entry.is_array() || entry.arr_size() < 3) continue;
+        const int start = RedisValueToInt(entry[0]);
+        const int end = RedisValueToInt(entry[1]);
+        const protocol::RedisValue& master = entry[2];
+        if (!master.is_array() || master.arr_size() < 2) continue;
+        std::string host = master[0].is_string() ? master[0].string_value() : "";
+        if (host.empty()) host = seed_host;
+        const int port = RedisValueToInt(master[1]);
+        if (start < 0 || end >= kRedisClusterSlots || start > end ||
+            host.empty() || port <= 0 || port > 65535) {
+            continue;
+        }
+        const std::string node_url = MakeRedisUrl(host, port, redis_password_, 0);
+        for (int slot = start; slot <= end; ++slot) {
+            next[slot] = node_url;
+        }
+        covered += static_cast<size_t>(end - start + 1);
+        if (std::find(masters.begin(), masters.end(), node_url) ==
+            masters.end()) {
+            masters.push_back(node_url);
+        }
+    }
+    if (covered == 0 || masters.empty()) return false;
+    if (covered < kRedisClusterSlots) {
+        LOG_WARN("Redis Cluster slots partial coverage: {}/{}", covered,
+                 kRedisClusterSlots);
+    }
+    {
+        std::unique_lock<std::shared_mutex> lock(slot_mu_);
+        slot_urls_ = std::move(next);
+        master_urls_ = std::move(masters);
+    }
+    return true;
+}
+
+std::string RedisStore::NodeUrlForKey(const std::string& key) const {
+    if (!cluster_mode_) return url_;
+    if (!key.empty()) {
+        const uint16_t slot = RedisKeySlot(key);
+        {
+            std::shared_lock<std::shared_mutex> lock(slot_mu_);
+            if (slot < slot_urls_.size() && !slot_urls_[slot].empty()) {
+                return slot_urls_[slot];
+            }
+        }
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(slot_mu_);
+        if (!master_urls_.empty()) return master_urls_.front();
+    }
+    return !seed_urls_.empty() ? seed_urls_.front() : url_;
+}
+
+bool RedisStore::Init(const Options& opt) {
+    InitWorkflowRuntime();
+    timeout_ms_ = opt.timeout_ms > 0 ? opt.timeout_ms : 2000;
+    hot_max_messages_ = opt.hot_max_messages > 0 ? opt.hot_max_messages : 500;
+    redis_password_ = opt.password;
+    cluster_mode_ = !opt.cluster_nodes.empty();
+
+    if (cluster_mode_) {
+        if (opt.db != 0) {
+            LOG_ERROR(
+                "Redis Cluster requires redis_db=0 (got {}); check "
+                "redis_cluster_nodes/redis_db",
+                opt.db);
+            return false;
+        }
+        seed_nodes_.clear();
+        seed_urls_.clear();
+        if (!ParseClusterNodes(opt.cluster_nodes, opt.password, &seed_nodes_,
+                               &seed_urls_)) {
+            LOG_ERROR("Redis Cluster node list is invalid: '{}'",
+                      opt.cluster_nodes);
+            return false;
+        }
+        bool slots_ok = false;
+        for (size_t i = 0; i < seed_urls_.size(); ++i) {
+            protocol::RedisValue value;
+            if (!SyncRedisCommand(seed_urls_[i], "CLUSTER", {"SLOTS"},
+                                  timeout_ms_, &value)) {
+                continue;
+            }
+            if (ApplyClusterSlots(value, seed_nodes_[i].first)) {
+                slots_ok = true;
+                break;
+            }
+        }
+        if (!slots_ok) {
+            LOG_ERROR("Redis Cluster CLUSTER SLOTS failed on all seed nodes");
+            return false;
+        }
+        std::vector<std::string> masters;
+        {
+            std::shared_lock<std::shared_mutex> lock(slot_mu_);
+            masters = master_urls_;
+        }
+        for (const auto& master : masters) {
+            for (const char* script : AllLuaScripts()) {
+                if (!SyncRedisCommand(master, "SCRIPT", {"LOAD", script},
+                                      timeout_ms_, nullptr)) {
+                    LOG_ERROR("Redis Cluster SCRIPT LOAD failed master={}",
+                              master);
+                    return false;
+                }
+            }
+        }
+        LOG_INFO("RedisStore cluster ready seeds={} masters={}",
+                 seed_urls_.size(), masters.size());
+        return true;
+    }
+
+    url_ = MakeRedisUrl(opt.host, opt.port, opt.password, opt.db);
+    // 启动期唯一允许的同步等待：PING 通了才算就绪。
+    protocol::RedisValue ping_value;
+    if (!SyncRedisCommand(url_, "PING", {}, timeout_ms_, &ping_value)) {
         LOG_ERROR("Redis PING failed: {}:{}", opt.host, opt.port);
         url_.clear();
         return false;
@@ -578,6 +873,7 @@ struct RedisTaskAwaiter {
     const std::vector<std::string>& params;
     int timeout_ms;
     SeriesWork* series;
+    bool asking{false};
 
     bool pushed{false};  // false = 没挂上 series，回调不会来
     int state{WFT_STATE_UNDEFINED};
@@ -587,8 +883,9 @@ struct RedisTaskAwaiter {
     std::atomic<bool> arrived{false};  // 回调与 await_suspend 谁后到谁 resume
 
     RedisTaskAwaiter(const std::string& u, const std::string& c,
-                     const std::vector<std::string>& p, int t, SeriesWork* s)
-        : url(u), cmd(c), params(p), timeout_ms(t), series(s) {}
+                     const std::vector<std::string>& p, int t, SeriesWork* s,
+                     bool a = false)
+        : url(u), cmd(c), params(p), timeout_ms(t), series(s), asking(a) {}
     RedisTaskAwaiter(const RedisTaskAwaiter&) = delete;
     RedisTaskAwaiter& operator=(const RedisTaskAwaiter&) = delete;
 
@@ -602,6 +899,7 @@ struct RedisTaskAwaiter {
             if (arrived.exchange(true, std::memory_order_acq_rel)) handle.resume();
         });
         task->get_req()->set_request(cmd, params);
+        if (asking) task->get_req()->set_asking(true);
         task->set_receive_timeout(timeout_ms);
         task->set_send_timeout(timeout_ms);
         if (!series_push(series, task)) return false;  // 不挂起，按失败继续
@@ -613,20 +911,91 @@ struct RedisTaskAwaiter {
 
 // 一条命令。series 为空时任务被 dismiss、回调不会来，按失败返回。
 co::Task<RedisStore::CmdResult> RedisStore::Exec(SeriesWork* cur, const Cmd* cmd) {
-    if (url_.empty() || !cur) co_return CmdResult{};
-    RedisTaskAwaiter task(url_, cmd->name, cmd->params, timeout_ms_, cur);
-    co_await task;
-    if (!task.pushed) co_return CmdResult{};
-    if (task.state != WFT_STATE_SUCCESS) {
-        LOG_ERROR("Redis task failed cmd={} state={} error={}", cmd->name, task.state,
-                  task.error);
-        co_return CmdResult{};
+    if (!cluster_mode_) {
+        if (url_.empty() || !cur) co_return CmdResult{};
+        RedisTaskAwaiter task(url_, cmd->name, cmd->params, timeout_ms_, cur,
+                              false);
+        co_await task;
+        if (!task.pushed) co_return CmdResult{};
+        if (task.state != WFT_STATE_SUCCESS) {
+            LOG_ERROR("Redis task failed cmd={} state={} error={}", cmd->name,
+                      task.state, task.error);
+            co_return CmdResult{};
+        }
+        CmdResult r;
+        r.ok = !task.value.is_error();
+        if (!r.ok) {
+            LOG_ERROR("Redis error cmd={}: {}", cmd->name,
+                      task.value.string_value());
+        }
+        r.reply = RedisReply(std::move(task.value));
+        co_return r;
     }
-    CmdResult r;
-    r.ok = !task.value.is_error();
-    if (!r.ok) LOG_ERROR("Redis error cmd={}: {}", cmd->name, task.value.string_value());
-    r.reply = RedisReply(std::move(task.value));
-    co_return r;
+
+    if (!cur) co_return CmdResult{};
+    const std::string key = KeyForExecCommand(cmd->name, cmd->params);
+    std::string url = NodeUrlForKey(key);
+    if (url.empty()) co_return CmdResult{};
+    bool asking = false;
+    constexpr int kMaxRedirectAttempts = 8;
+
+    for (int attempt = 0; attempt < kMaxRedirectAttempts; ++attempt) {
+        RedisTaskAwaiter task(url, cmd->name, cmd->params, timeout_ms_, cur,
+                              asking);
+        co_await task;
+        if (!task.pushed) co_return CmdResult{};
+        if (task.state != WFT_STATE_SUCCESS) {
+            LOG_ERROR("Redis cluster task failed cmd={} url={} state={} error={}",
+                      cmd->name, url, task.state, task.error);
+            co_return CmdResult{};
+        }
+        if (!task.value.is_error()) {
+            CmdResult r;
+            r.ok = true;
+            r.reply = RedisReply(std::move(task.value));
+            co_return r;
+        }
+
+        const std::string err = task.value.string_value();
+        bool redirect_ask = false;
+        int slot = -1;
+        std::string hostport;
+        if (ParseRedirectError(err, &redirect_ask, &slot, &hostport)) {
+            std::string host;
+            int port = 0;
+            if (ParseHostPort(hostport, &host, &port)) {
+                const std::string target =
+                    MakeRedisUrl(host, port, redis_password_, 0);
+                if (!redirect_ask) {
+                    // MOVED：刷新该槽位到目标主节点，再重发一次。
+                    {
+                        std::unique_lock<std::shared_mutex> lock(slot_mu_);
+                        if (slot >= 0 && slot < kRedisClusterSlots) {
+                            if (slot_urls_.size() < kRedisClusterSlots) {
+                                slot_urls_.resize(kRedisClusterSlots);
+                            }
+                            slot_urls_[slot] = target;
+                        }
+                    }
+                    asking = false;
+                } else {
+                    // ASK：临时迁移，带 ASKING 直连目标节点重发（不刷槽表）。
+                    asking = true;
+                }
+                url = target;
+                continue;
+            }
+        }
+
+        LOG_ERROR("Redis error cmd={} url={}: {}", cmd->name, url, err);
+        CmdResult r;
+        r.ok = false;
+        r.reply = RedisReply(std::move(task.value));
+        co_return r;
+    }
+    LOG_ERROR("Redis cluster command exceeded redirect limit cmd={}",
+              cmd->name);
+    co_return CmdResult{};
 }
 
 co::Task<bool> RedisStore::SetToken(SeriesWork* cur, std::string token,
@@ -694,16 +1063,15 @@ RedisStore::GetUserRoutesBatch(SeriesWork* cur, std::vector<int64_t> user_ids) {
                    user_ids.end());
     std::unordered_map<int64_t, std::vector<std::string>> out;
     if (user_ids.empty()) co_return out;
-    std::vector<std::string> params;
-    params.reserve(user_ids.size() + 1);
-    for (int64_t uid : user_ids) params.push_back(RouteCometKey(uid));
-    const Cmd cmd{"MGET", std::move(params)};
-    const CmdResult r = co_await Exec(cur, &cmd);
-    if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
-    for (size_t i = 0; i < user_ids.size(); ++i) {
+    // Cluster 下不同用户的 key 可能在不同 slot，MGET 会 CROSSSLOT：
+    // 拆成逐用户 GET 串行执行。
+    for (int64_t uid : user_ids) {
+        const Cmd cmd{"GET", {RouteCometKey(uid)}};
+        const CmdResult r = co_await Exec(cur, &cmd);
+        if (!r.ok) co_return std::nullopt;
         std::vector<std::string> comets;
-        if (i < r.reply.size() && r.reply[i].is_string()) {
-            const std::string raw = r.reply[i].data().s;
+        if (r.reply.is_string()) {
+            const std::string raw = r.reply.data().s;
             size_t pos = 0;
             while (pos < raw.size()) {
                 const size_t comma = raw.find(',', pos);
@@ -714,9 +1082,7 @@ RedisStore::GetUserRoutesBatch(SeriesWork* cur, std::vector<int64_t> user_ids) {
                 pos = comma + 1;
             }
         }
-        // 离线用户没有 routecomet（MGET 返回 nil）视为无在线路由；不做逐用户回退，
-        // 否则 500 人群离线多时会退化成 500 次串行 Redis 往返。
-        out.emplace(user_ids[i], std::move(comets));
+        out.emplace(uid, std::move(comets));
     }
     co_return out;
 }
@@ -803,6 +1169,16 @@ co::Task<RedisStore::SeqApplyResult> RedisStore::ApplySessionLeaseAndNext(
     co_return out;
 }
 
+co::Task<bool> RedisStore::ResetSessionSeqState(SeriesWork* cur,
+                                                 std::string session_id) {
+    if (session_id.empty()) co_return false;
+    const Cmd cmd{"EVAL",
+                  {kSeqResetScript, "2", SeqKey(session_id),
+                   SeqCeilKey(session_id)}};
+    const CmdResult r = co_await Exec(cur, &cmd);
+    co_return r.ok;
+}
+
 co::Task<bool> RedisStore::AddRecentMessage(SeriesWork* cur,
                                             std::string session_id,
                                             int64_t msg_seq,
@@ -880,26 +1256,34 @@ co::Task<bool> RedisStore::AddHotMessage(SeriesWork* cur, std::string session_id
                                          int64_t sender_id, int64_t peer_id,
                                          int64_t now_ms) {
     if (session_id.empty() || msg_seq <= 0) co_return false;
-    const std::string key = HotKey(session_id);
+    // hotmsg:{sid} 与 hot:user:{uid} 的 hash tag 不同（sid vs uid），
+    // 不能放进同一条 Lua：拆成串行步骤，各自单 key 原子。
+    const Cmd msg_cmd{"EVAL",
+                      {kHotAddScript, "1", HotKey(session_id),
+                       std::to_string(msg_seq), std::move(message_json),
+                       std::to_string(hot_max_messages_)}};
+    const CmdResult mr = co_await Exec(cur, &msg_cmd);
+    bool ok = mr.ok;
+    if (!ok) LOG_WARN("hot add failed session={} seq={}", session_id, msg_seq);
+
     const int64_t uid1 = sender_id > 0 ? sender_id : peer_id;
     const int64_t uid2 = peer_id > 0 ? peer_id : uid1;
-    const std::string ukey1 = uid1 > 0 ? HotUserKey(uid1) : std::string();
-    const std::string ukey2 = uid2 > 0 ? HotUserKey(uid2) : std::string();
-    const Cmd cmd{"EVAL",
-                  {kHotAddScript,
-                   "3",
-                   key,
-                   ukey1,
-                   ukey2,
-                   std::to_string(msg_seq),
-                   std::move(message_json),
-                   std::to_string(hot_max_messages_),
-                   std::to_string(now_ms),
-                   session_id,
-                   std::to_string(kHotMaxSessions)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
-    if (!r.ok) LOG_WARN("hot add failed session={} seq={}", session_id, msg_seq);
-    co_return r.ok;
+    std::vector<int64_t> uids;
+    if (uid1 > 0) uids.push_back(uid1);
+    if (uid2 > 0 && uid2 != uid1) uids.push_back(uid2);
+    for (int64_t uid : uids) {
+        const Cmd touch_cmd{"EVAL",
+                            {kHotUserTouchScript, "1", HotUserKey(uid),
+                             std::to_string(now_ms), session_id,
+                             std::to_string(kHotMaxSessions)}};
+        const CmdResult tr = co_await Exec(cur, &touch_cmd);
+        if (!tr.ok) {
+            LOG_WARN("hot user index failed uid={} session={}", uid,
+                     session_id);
+            ok = false;
+        }
+    }
+    co_return ok;
 }
 
 co::Task<std::optional<std::vector<std::string>>> RedisStore::GetHotSessions(
@@ -923,32 +1307,28 @@ RedisStore::GetHotBatch(SeriesWork* cur, std::vector<HotQuery> queries,
                         int limit) {
     if (queries.empty()) co_return std::map<std::string, HotBatchEntry>{};
     if (limit <= 0) limit = 1;
-    std::vector<std::string> params;
-    params.reserve(queries.size() + 1);
-    for (const auto& q : queries) params.push_back(HotKey(q.session_id));
-    const Cmd cmd{"MGET", std::move(params)};
-    const CmdResult r = co_await Exec(cur, &cmd);
-    if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
-
+    // 不同会话的 hotmsg:{sid} 槽位不同：Cluster 下拆成逐 key GET。
     std::map<std::string, HotBatchEntry> out;
-    for (size_t i = 0; i < queries.size(); ++i) {
+    for (const auto& q : queries) {
+        const Cmd cmd{"GET", {HotKey(q.session_id)}};
+        const CmdResult r = co_await Exec(cur, &cmd);
+        if (!r.ok) co_return std::nullopt;
         HotBatchEntry entry;
-        if (i < r.reply.size() && r.reply[i].is_string()) {
+        if (r.reply.is_string()) {
             const std::vector<HotRecord> records =
-                ParseHotRecords(r.reply[i].data().s);
+                ParseHotRecords(r.reply.data().s);
             if (!records.empty()) {
                 entry.max_seq = records.back().seq;
-                const int64_t cursor = queries[i].cursor;
                 for (auto it = records.rbegin();
                      it != records.rend() &&
                      static_cast<int>(entry.messages.size()) < limit;
                      ++it) {
-                    if (it->seq <= cursor) break;
+                    if (it->seq <= q.cursor) break;
                     entry.messages.push_back({it->seq, it->json});
                 }
             }
         }
-        out.emplace(queries[i].session_id, std::move(entry));
+        out.emplace(q.session_id, std::move(entry));
     }
     co_return out;
 }
@@ -1203,21 +1583,23 @@ co::Task<std::optional<int64_t>> RedisStore::GetLoginLockRemaining(
     int64_t now_ms) {
     const std::string acct = account.empty() ? "-" : account;
     const std::string ip_key = ip.empty() ? "-" : ip;
-    const Cmd cmd{"MGET", {LoginLockAccountKey(acct), LoginLockIpKey(ip_key)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
-    if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
     int64_t remaining = 0;
-    const size_t n = std::min<size_t>(r.reply.size(), 2);
-    for (size_t i = 0; i < n; ++i) {
+    // 账号与 IP 的 hash tag 不同，拆成两次 GET，禁止跨槽 MGET。
+    for (const std::string& key :
+         {LoginLockAccountKey(acct), LoginLockIpKey(ip_key)}) {
+        const Cmd cmd{"GET", {key}};
+        const CmdResult r = co_await Exec(cur, &cmd);
+        if (!r.ok) co_return std::nullopt;
+        if (r.reply.is_nil()) continue;
         int64_t until_ms = 0;
-        if (r.reply[i].is_string()) {
+        if (r.reply.is_string()) {
             try {
-                until_ms = std::stoll(r.reply[i].data().s);
+                until_ms = std::stoll(r.reply.data().s);
             } catch (...) {
                 until_ms = 0;
             }
-        } else if (r.reply[i].is_integer()) {
-            until_ms = r.reply[i].integer();
+        } else if (r.reply.is_integer()) {
+            until_ms = r.reply.integer();
         }
         if (until_ms > now_ms) {
             remaining = std::max(remaining, until_ms - now_ms);
@@ -1237,22 +1619,27 @@ co::Task<bool> RedisStore::RecordLoginFailure(SeriesWork* cur,
     if (fail_max <= 0 || lock_seconds <= 0) co_return true;
     const int64_t until_ms =
         now_ms + static_cast<int64_t>(lock_seconds) * 1000;
-    const Cmd cmd{
-        "EVAL",
-        {kLoginFailureScript,
-         "4",
-         LoginFailAccountKey(acct),
-         LoginFailIpKey(ip_key),
-         LoginLockAccountKey(acct),
-         LoginLockIpKey(ip_key),
-         std::to_string(fail_max),
-         std::to_string(lock_seconds),
-         std::to_string(until_ms)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
-    if (!r.ok) {
-        LOG_WARN("record login failure failed account={} ip={}", acct, ip_key);
+    // 账号对与 IP 对各自同 tag，但两个维度 tag 不同：串行两次 Lua。
+    const std::vector<std::pair<std::string, std::string>> pairs = {
+        {LoginFailAccountKey(acct), LoginLockAccountKey(acct)},
+        {LoginFailIpKey(ip_key), LoginLockIpKey(ip_key)}};
+    bool ok = true;
+    for (const auto& [fail_key, lock_key] : pairs) {
+        const Cmd cmd{"EVAL",
+                      {kLoginFailureScript,
+                       "2",
+                       fail_key,
+                       lock_key,
+                       std::to_string(fail_max),
+                       std::to_string(lock_seconds),
+                       std::to_string(until_ms)}};
+        const CmdResult r = co_await Exec(cur, &cmd);
+        if (!r.ok) {
+            LOG_WARN("record login failure failed key={}", fail_key);
+            ok = false;
+        }
     }
-    co_return r.ok;
+    co_return ok;
 }
 
 co::Task<bool> RedisStore::ResetLoginFailures(SeriesWork* cur,
@@ -1260,9 +1647,14 @@ co::Task<bool> RedisStore::ResetLoginFailures(SeriesWork* cur,
                                               const std::string& ip) {
     const std::string acct = account.empty() ? "-" : account;
     const std::string ip_key = ip.empty() ? "-" : ip;
-    const Cmd cmd{"DEL", {LoginFailAccountKey(acct), LoginFailIpKey(ip_key)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
-    co_return r.ok;
+    bool ok = true;
+    for (const std::string& key :
+         {LoginFailAccountKey(acct), LoginFailIpKey(ip_key)}) {
+        const Cmd cmd{"DEL", {key}};
+        const CmdResult r = co_await Exec(cur, &cmd);
+        ok = ok && r.ok;
+    }
+    co_return ok;
 }
 
 co::Task<std::optional<RedisStore::RateLimitDecision>>
@@ -1434,27 +1826,25 @@ co::Task<bool> RedisStore::RecordRecallSeqs(SeriesWork* cur,
     std::sort(user_ids.begin(), user_ids.end());
     user_ids.erase(std::unique(user_ids.begin(), user_ids.end()),
                    user_ids.end());
-    std::vector<std::string> args;
-    args.reserve(user_ids.size() + 5);
-    args.push_back(kRecordRecallScript);
-    args.push_back(std::to_string(user_ids.size() + 1));
-    args.push_back(SpecialSeqKey(session_id));
+    // special:{sid} 与 recall:user:{uid} 的 hash tag 不同：先写 special
+    // （单 key Lua），再逐用户串行 SADD（每个 key 槽位不同，不能多键命令）。
+    const Cmd special_cmd{"EVAL",
+                          {kRecordRecallScript, "1", SpecialSeqKey(session_id),
+                           std::to_string(target_seq),
+                           std::to_string(control_seq)}};
+    const CmdResult sr = co_await Exec(cur, &special_cmd);
+    bool ok = sr.ok;
     for (int64_t uid : user_ids) {
-        if (uid > 0) args.push_back(RecallUserKey(uid));
+        if (uid <= 0) continue;
+        const Cmd sadd_cmd{"SADD", {RecallUserKey(uid), session_id}};
+        const CmdResult r = co_await Exec(cur, &sadd_cmd);
+        ok = ok && r.ok;
     }
-    // 重新计算 numkeys：负数/0 已被过滤，避免与 keys 数量不一致
-    const size_t numkeys = args.size() - 2;
-    args[1] = std::to_string(numkeys);
-    args.push_back(std::to_string(target_seq));
-    args.push_back(std::to_string(control_seq));
-    args.push_back(session_id);
-    const Cmd cmd{"EVAL", std::move(args)};
-    const CmdResult r = co_await Exec(cur, &cmd);
-    if (!r.ok) {
+    if (!ok) {
         LOG_WARN("record recall seqs failed session={} target={} control={}",
                  session_id, target_seq, control_seq);
     }
-    co_return r.ok;
+    co_return ok;
 }
 
 co::Task<std::optional<std::vector<std::string>>>
@@ -1507,15 +1897,15 @@ co::Task<bool> RedisStore::InvalidateUserGroupCache(
     std::sort(user_ids.begin(), user_ids.end());
     user_ids.erase(std::unique(user_ids.begin(), user_ids.end()),
                    user_ids.end());
-    std::vector<std::string> keys;
-    keys.reserve(user_ids.size());
+    bool ok = true;
+    // read:{uid} 的 tag 是用户维度，不能跨槽多键 DEL：逐用户串行删除。
     for (int64_t uid : user_ids) {
-        if (uid > 0) keys.push_back(ReadCacheKey(uid));
+        if (uid <= 0) continue;
+        const Cmd cmd{"DEL", {ReadCacheKey(uid)}};
+        const CmdResult r = co_await Exec(cur, &cmd);
+        ok = ok && r.ok;
     }
-    if (keys.empty()) co_return true;
-    const Cmd cmd{"DEL", std::move(keys)};
-    const CmdResult r = co_await Exec(cur, &cmd);
-    co_return r.ok;
+    co_return ok;
 }
 
 }  // namespace zvcast

@@ -132,6 +132,8 @@ Config LoadConfig(const std::string& path) {
             cfg.redis_password = value;
         else if (key == "redis_db")
             cfg.redis_db = as_int(cfg.redis_db);
+        else if (key == "redis_cluster_nodes")
+            cfg.redis_cluster_nodes = value;
         else if (key == "redis_rw_timeout_ms")
             cfg.redis_rw_timeout_ms = as_int(cfg.redis_rw_timeout_ms);
 

@@ -1,6 +1,8 @@
 #include "seq_allocator.h"
 
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 #include "logging.h"
@@ -12,6 +14,17 @@ namespace {
 
 constexpr int kMaxLeaseAttempts = 16;
 
+// 每进程对每个会话首次分配前做一次陈旧检测：Redis 若为空/不存在由预租
+// 自然恢复；若 Redis 有 seq 但小于 MySQL 已落盘水位（典型如切回旧快照 /
+// 旧后端），删除 Redis 状态强制从 MySQL reserved_high 之后续号。
+std::mutex g_seq_validate_mu;
+std::unordered_set<std::string> g_seq_validated_sessions;
+
+bool TakeSessionValidation(const std::string& session_id) {
+    std::lock_guard<std::mutex> lock(g_seq_validate_mu);
+    return g_seq_validated_sessions.insert(session_id).second;
+}
+
 }  // namespace
 
 co::Task<int64_t> AllocateSessionSeq(SeriesWork* series, RedisStore* redis,
@@ -20,6 +33,26 @@ co::Task<int64_t> AllocateSessionSeq(SeriesWork* series, RedisStore* redis,
                                      int64_t lease_batch) {
     if (!redis || session_id.empty()) co_return 0;
     if (lease_batch <= 0) lease_batch = 100;
+
+    if (sessions && TakeSessionValidation(session_id)) {
+        auto redis_seq = co_await redis->PeekSessionIssuedSeq(series, session_id);
+        if (redis_seq && *redis_seq > 0) {
+            auto [sok, session, serr] =
+                co_await co::Await<bool, Session, std::string>([&](auto done) {
+                    sessions->GetSessionById(series, session_id,
+                                             std::move(done));
+                });
+            (void)serr;
+            const int64_t persisted = sok ? session.last_msg_seq : 0;
+            if (persisted > *redis_seq) {
+                LOG_WARN(
+                    "stale Redis seq detected session={} redis_seq={} "
+                    "persisted={}; reseed from MySQL reserved_high",
+                    session_id, *redis_seq, persisted);
+                co_await redis->ResetSessionSeqState(series, session_id);
+            }
+        }
+    }
 
     for (int attempt = 0; attempt < kMaxLeaseAttempts; ++attempt) {
         const RedisStore::SeqStepResult step =

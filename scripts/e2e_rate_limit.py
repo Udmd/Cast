@@ -394,7 +394,7 @@ def main() -> int:
         d1 = u1["data"]
         d2 = u2["data"]
         sid = single_session_id(d1["user_id"], d2["user_id"])
-        seq_key = f"session:{sid}:seq"
+        seq_key = f"session:{{{sid}}}:seq"
         before = redis_cmd(args.redis_host, args.redis_port, args.redis_db, "GET", seq_key)
         before_seq = int(before) if before not in (None, "") else 0
 

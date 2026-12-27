@@ -266,7 +266,7 @@ def main() -> int:
         try:
             from zvclient import redis_cmd, single_session_id as _ssid
             _ = _ssid
-            redis_cmd(args.logic_host, 6379, 0, "DEL", f"hotmsg:{sid}")
+            redis_cmd(args.logic_host, 6379, 0, "DEL", f"hotmsg:{{{sid}}}")
         except Exception:
             pass
         hm = history(http, bob["token"], sid)

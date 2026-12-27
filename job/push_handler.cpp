@@ -21,6 +21,7 @@ bool PushHandler::Init() {
     ro.password = cfg_.redis_password;
     ro.db = cfg_.redis_db;
     ro.timeout_ms = cfg_.redis_rw_timeout_ms;
+    ro.cluster_nodes = cfg_.redis_cluster_nodes;
     if (!redis_.Init(ro)) return false;
 
     KafkaConsumer::Options opts;

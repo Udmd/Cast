@@ -178,7 +178,7 @@ def main() -> int:
 
     # ---- 2. 群主踢人：不通告、不占序号、历史无系统消息 ----
     # 先清掉可能残留的旧推送帧（owner 只有刚才的 leave 帧已读走；kickee 也读走）
-    seq_key = f"session:{sid}:seq"
+    seq_key = f"session:{{{sid}}}:seq"
     before_seq = redis_cmd(
         args.redis_host, args.redis_port, args.redis_db, "GET", seq_key
     )
