@@ -46,8 +46,11 @@ using RoomId = StrongId<RoomIdTag>;
 static_assert(sizeof(UserId) == sizeof(int64_t));
 static_assert(std::is_trivially_copyable_v<UserId>);
 static_assert(!std::is_convertible_v<int64_t, UserId>, "禁止裸整数隐式变 ID");
+static_assert(std::is_constructible_v<UserId, int64_t>, "显式 UserId{x} 必须可用");
 static_assert(!std::is_convertible_v<UserId, RoomId>, "禁止不同 ID 互转");
-static_assert(!std::is_constructible_v<RoomId, UserId>);
+static_assert(!std::is_convertible_v<RoomId, UserId>, "禁止不同 ID 互转");
+static_assert(!std::is_constructible_v<RoomId, UserId>, "禁止不同 ID 构造");
+static_assert(!std::is_constructible_v<UserId, RoomId>, "禁止不同 ID 构造");
 
 }  // namespace zvcast
 

@@ -5,6 +5,7 @@
 #include "conversation_store.h"
 #include "group_dao.h"
 #include "message_dao.h"
+#include "message_pipeline.h"
 #include "net/http_server_lite.h"
 #include "rate_limit.h"
 #include "room_dao.h"
@@ -75,6 +76,8 @@ class HttpApiServer {
     co::Task<void> handleGroupMembers(RequestContextPtr ctx);
     // 聊天室
     co::Task<void> handleChatroomCreate(RequestContextPtr ctx);
+    // HTTP 发消息：与 WS SendUpstreamMessage 共用 UpstreamSendFlow。
+    co::Task<void> handleMessageSend(RequestContextPtr ctx);
 
     // 从 Authorization: Bearer <token> 取 token 查 Redis。失败已回 401，返回 0。
     co::Task<int64_t> Authenticate(RequestContextPtr ctx);
@@ -110,6 +113,10 @@ class HttpApiServer {
     int sync_max_messages_{100};  // /api/sync 每会话最多返回条数
     int group_max_members_{500};
     int64_t seq_lease_batch_{100};  // 会话序号 MySQL 号段预租大小
+    int idemp_pending_ttl_sec_{30};
+    int idemp_done_ttl_sec_{86400};
+    int group_cache_ttl_ms_{1000};
+    SendRateGate send_rate_;
     std::string password_algorithm_{"pbkdf2_sha256"};  // 当前统一算法
     int password_iterations_{100000};   // PBKDF2 当前迭代次数
     std::string dummy_password_hash_;   // 账号不存在时做等价校验耗时

@@ -1,5 +1,6 @@
 #include "http_server.h"
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -163,6 +164,16 @@ HttpApiServer::HttpApiServer(uint16_t port, Deps deps, const Config& config)
       sync_max_messages_(config.sync_max_messages > 0 ? config.sync_max_messages : 100),
       group_max_members_(config.group_max_members > 0 ? config.group_max_members : 500),
       seq_lease_batch_(config.seq_lease_batch > 0 ? config.seq_lease_batch : 100),
+      idemp_pending_ttl_sec_(config.idemp_pending_ttl_sec > 0
+                                 ? config.idemp_pending_ttl_sec
+                                 : 30),
+      idemp_done_ttl_sec_(config.idemp_done_ttl_sec > 0
+                              ? config.idemp_done_ttl_sec
+                              : 86400),
+      group_cache_ttl_ms_(config.group_member_cache_ms > 0
+                              ? std::min(config.group_member_cache_ms, 1000)
+                              : 1000),
+      send_rate_(config),
       password_algorithm_(
           NormalizePasswordAlgorithm(config.password_hash_algorithm)),
       password_iterations_(config.password_pbkdf2_iterations > 0
@@ -255,6 +266,7 @@ void HttpApiServer::onRequest(const RequestContextPtr& ctx) {
         {"/api/session/message_delete", &HttpApiServer::handleDeleteMessage},
         {"/api/session/delete_message", &HttpApiServer::handleDeleteMessage},
         {"/api/session/hide_message", &HttpApiServer::handleDeleteMessage},
+        {"/api/message/send", &HttpApiServer::handleMessageSend},
         {"/api/message/delete", &HttpApiServer::handleDeleteMessage},
         {"/api/message/delete_self", &HttpApiServer::handleDeleteMessage},
         {"/api/session/message/delete", &HttpApiServer::handleDeleteMessage},

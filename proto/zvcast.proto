@@ -166,6 +166,13 @@ message PushToCometRequest {
   string src_conn_id = 13;       // 上行来源连接；发送方自己其它连接不包含它
   ReadReceiptPayload read_receipt = 14;
   TypingPayload typing = 15;
+  // 记录角色（Logic 发送管线把一条业务消息拆成「1 条 persist_only + N 条推送/扩散记录」）：
+  //   两者都为 false：兼容旧记录，Push / Persist 两组都处理；
+  //   persist_only=true：只有 Persist 组落盘，Push 组跳过；
+  //   push_only=true：只有 Push 组推送（comet_id 非空时定向到该 Comet，
+  //                   为空时由 Push 组按 targets 查路由/扩散），Persist 组跳过。
+  bool persist_only = 16;
+  bool push_only = 17;
 }
 
 message PushToCometReply {

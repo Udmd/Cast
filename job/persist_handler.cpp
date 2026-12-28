@@ -372,6 +372,8 @@ void PersistHandler::HandleBatch(const std::vector<std::string>& values,
             LOG_ERROR("[Persist] bad PushToCometRequest, skipped");
             continue;
         }
+        // Logic 发送管线拆分出的 push_only 记录只给 Push 组推送，不落盘。
+        if (req.push_only()) continue;
         // read_sync / read_receipt / typing 等控制事件不落盘，只有消息记录写 MySQL。
         if (req.kind() != PUSH_KIND_MESSAGE &&
             req.kind() != PUSH_KIND_UNSPECIFIED) {

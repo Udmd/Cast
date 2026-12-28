@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace protocol {
@@ -43,19 +44,23 @@ namespace zvcast {
 class RedisStore {
    public:
     // ---- 消息幂等状态机 ----
-    enum class IdempClaimStatus {
-        kError = 0,     // Redis 出错
-        kClaimed = 1,   // 抢占成功，可继续 INCR
-        kConflict = 2,  // 同 client_msg_id 指纹不同（409）
-        kInFlight = 3,  // 同指纹仍在 CLAIMED（409）
-        kPrepared = 4,  // 已封存，复用 owner + packed 重投 Kafka
-        kDone = 5,      // 已完成，复用 packed 回放 ACK
-    };
-    struct IdempClaimResult {
-        IdempClaimStatus status{IdempClaimStatus::kError};
+    // Claim 六态结果用 std::variant：第 0 个备选固定为 Error（默认构造安全）。
+    // 仅 Prepared 拥有 {owner, packed}、仅 Done 拥有 {packed}；其余状态为空结构。
+    // 调用方必须 std::visit(Overloaded{...}, claim) 穷尽处理，漏写任一分支直接编译失败。
+    struct IdempError {};       // Redis 出错
+    struct IdempAcquired {};    // 抢占成功，可继续 INCR
+    struct IdempConflict {};    // 同 client_msg_id 指纹不同（409）
+    struct IdempInFlight {};    // 同指纹仍在 CLAIMED（409）
+    struct IdempPrepared {      // 已封存，复用 owner + packed 重投 Kafka
         std::string owner;
         std::string packed;
     };
+    struct IdempDone {          // 已完成，复用 packed 回放 ACK
+        std::string packed;
+    };
+    using IdempClaimResult =
+        std::variant<IdempError, IdempAcquired, IdempConflict, IdempInFlight,
+                     IdempPrepared, IdempDone>;
 
     struct HotQuery {
         std::string session_id;

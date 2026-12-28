@@ -1,0 +1,6 @@
+# LSAN 抑制：第三方动态库的进程级一次性分配（OpenSSL/libcrypto 全局状态）。
+# 本项目 ASAN 只插桩自编代码，第三方 .so 的一次性全局分配会在退出时被误报为泄漏；
+# 真正要抓的是协程帧泄漏 / 悬垂栈引用（项目源码路径），见 scripts/leak_check.sh。
+leak:CRYPTO_zalloc
+leak:OPENSSL_init_crypto
+leak:libcrypto.so

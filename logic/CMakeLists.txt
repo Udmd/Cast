@@ -18,6 +18,7 @@ target_link_libraries(zvcast_redis
 add_executable(logic_server
   main.cpp
   logic_handler.cpp
+  message_pipeline.cpp
   conversation_store.cpp
   seq_allocator.cpp
   srpc_service.cpp

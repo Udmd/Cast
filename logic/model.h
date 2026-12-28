@@ -31,6 +31,7 @@ enum class SessionType {
 //   单聊   single:{较小 uid}:{较大 uid}
 inline constexpr std::string_view kSingleSessionPrefix = "single:";
 inline constexpr std::string_view kGroupSessionPrefix = "group:";
+inline constexpr std::string_view kRoomSessionPrefix = "room:";
 
 inline bool StartsWithPrefix(const std::string& s, std::string_view prefix) {
     return s.size() >= prefix.size() &&
@@ -44,6 +45,10 @@ inline std::string MakeSingleSessionId(UserId user_a, UserId user_b) {
 
 inline std::string MakeGroupSessionId(int64_t gid) {
     return fmt::format("{}{}", kGroupSessionPrefix, gid);
+}
+
+inline std::string MakeRoomSessionId(RoomId room) {
+    return fmt::format("{}{}", kRoomSessionPrefix, room);
 }
 
 

@@ -1696,10 +1696,10 @@ co::Task<bool> RedisStore::TryAcquireThrottle(SeriesWork* cur, std::string key,
 co::Task<RedisStore::IdempClaimResult> RedisStore::ClaimIdempotency(
     SeriesWork* cur, int64_t user_id, std::string client_msg_id,
     std::string fingerprint, std::string owner, int pending_ttl_sec) {
-    IdempClaimResult result;
+    // 第 0 个备选 IdempError：任何参数 / Redis 错误都落到这里。
     if (user_id <= 0 || client_msg_id.empty() || fingerprint.empty() ||
         owner.empty()) {
-        co_return result;
+        co_return IdempClaimResult{};
     }
     if (pending_ttl_sec <= 0) pending_ttl_sec = 30;
     const Cmd cmd{"EVAL",
@@ -1710,38 +1710,32 @@ co::Task<RedisStore::IdempClaimResult> RedisStore::ClaimIdempotency(
                    std::move(owner),
                    std::to_string(pending_ttl_sec)}};
     const CmdResult r = co_await Exec(cur, &cmd);
-    if (!r.ok || !r.reply.is_array() || r.reply.size() < 1) co_return result;
+    if (!r.ok || !r.reply.is_array() || r.reply.size() < 1) {
+        co_return IdempClaimResult{};
+    }
     const int64_t code = r.reply[0].is_integer()
                              ? r.reply[0].integer()
                              : ReplyInt(r.reply[0]);
+    auto str_at = [&](size_t i) -> std::string {
+        return (i < r.reply.size() && r.reply[i].is_string())
+                   ? std::string(r.reply[i].data().s)
+                   : std::string();
+    };
     switch (code) {
-        case 0:
-            result.status = IdempClaimStatus::kClaimed;
-            break;
-        case 1:
-            result.status = IdempClaimStatus::kConflict;
-            break;
-        case 2:
-            result.status = IdempClaimStatus::kInFlight;
-            break;
-        case 3:
-            result.status = IdempClaimStatus::kPrepared;
-            break;
-        case 4:
-            result.status = IdempClaimStatus::kDone;
-            break;
+        case 0:  // CLAIMED：{0, owner, ''}
+            co_return IdempClaimResult{std::in_place_index<1>};
+        case 1:  // 指纹不同
+            co_return IdempClaimResult{std::in_place_index<2>};
+        case 2:  // 同指纹仍在 CLAIMED
+            co_return IdempClaimResult{std::in_place_index<3>};
+        case 3:  // PREPARED：{3, owner, packed}
+            co_return IdempClaimResult{
+                std::in_place_index<4>, str_at(1), str_at(2)};
+        case 4:  // DONE：{4, owner, packed}，调用方只取 packed
+            co_return IdempClaimResult{std::in_place_index<5>, str_at(2)};
         default:
             co_return IdempClaimResult{};
     }
-    if (r.reply.size() >= 3 && r.reply[1].is_string() &&
-        r.reply[2].is_string()) {
-        result.owner = r.reply[1].data().s;
-        result.packed = r.reply[2].data().s;
-    } else if (r.reply.size() >= 2 && r.reply[1].is_string()) {
-        // CLAIMED 时 Lua 返回 {0, owner, ''}，后面元素可能被空串省略。
-        result.owner = r.reply[1].data().s;
-    }
-    co_return result;
 }
 
 co::Task<bool> RedisStore::PrepareIdempotency(

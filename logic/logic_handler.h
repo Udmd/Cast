@@ -11,6 +11,7 @@
 #include "job/comet_srpc_client.h"
 #include "kafka_producer.h"
 #include "message_dao.h"
+#include "message_pipeline.h"
 #include "rate_limit.h"
 #include "redis_store.h"
 #include "series_push.h"
@@ -46,11 +47,10 @@ class LogicHandler {
                                SimpleReply* resp);
 
    private:
-    co::Task<void> SendChat(SeriesWork* series,
-                            const UpstreamMessageRequest* req,
+    co::Task<void> SendChat(SeriesWork* series, const UpstreamTarget& target,
                             UpstreamMessageReply* resp);
     co::Task<void> SendGroupChat(SeriesWork* series,
-                                 const UpstreamMessageRequest* req,
+                                 const UpstreamTarget& target,
                                  UpstreamMessageReply* resp);
     co::Task<std::optional<std::vector<int64_t>>> LoadGroupMembers(
         SeriesWork* series, int64_t gid);
@@ -66,12 +66,7 @@ class LogicHandler {
     bool IsAdminUid(int64_t uid) const;
     // 每用户 / 每会话发言令牌桶；必须在 IncrSessionSeq 之前调用。
     bool AllowSend(int64_t uid, const std::string& session_id);
-    // Complete 幂等状态（DONE），失败重试最多 3 次；仍失败只记 ERROR 日志。
-    co::Task<bool> CompleteIdempotencyWithRetry(SeriesWork* series,
-                                                int64_t uid,
-                                                std::string client_msg_id,
-                                                std::string owner,
-                                                std::string packed);
+    UpstreamSendFlow::Deps MakeSendDeps();
 
     RedisStore* redis_;
     KafkaProducer* producer_;  // topic push_to_comet
@@ -80,9 +75,7 @@ class LogicHandler {
     GroupCache* group_cache_;  // 进程内群成员缓存（TTL ≤ 1s，写路径失效）
     SessionDao* sessions_;     // 会话序号 MySQL 号段预租
     ConversationStore recent_store_;  // session:{sid}:recent 热窗口
-    RateSpec send_user_spec_;
-    RateSpec send_room_spec_;
-    ShardedRateLimiter send_limiter_{64};
+    SendRateGate send_rate_;   // 每用户 / 每会话发送令牌桶
     int recall_window_sec_{120};
     int group_cache_ttl_ms_{1000};
     int idemp_pending_ttl_sec_{30};

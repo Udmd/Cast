@@ -390,4 +390,156 @@ co::Task<void> HttpApiServer::handleUnread(RequestContextPtr ctx) {
     finish_json(ctx, 0, "ok", data.Dump());
 }
 
+
+// HTTP 发消息：与 WS SendUpstreamMessage 共用 UpstreamSendFlow。
+// 请求 body：{"to_user_id"|"group_id","client_msg_id"?,"content"?...}；
+// from_user_id 取自身份验证出的 user_id，忽略 body 里的同名字段。
+co::Task<void> HttpApiServer::handleMessageSend(RequestContextPtr ctx) {
+    const int64_t user_id = co_await Authenticate(ctx);
+    if (user_id <= 0) co_return;
+
+    JsonDoc j;
+    if (!ParseJsonObject(ctx->body, &j)) {
+        finish_error(ctx, 400, "invalid json body");
+        co_return;
+    }
+    int64_t to_uid = 0;
+    if (!JsonGetInt64Loose(j, "to_user_id", &to_uid)) {
+        JsonGetInt64Loose(j, "to_user", &to_uid);
+    }
+    int64_t gid = 0;
+    if (!JsonGetInt64Loose(j, "group_id", &gid)) {
+        JsonGetInt64Loose(j, "gid", &gid);
+    }
+    int64_t room_id = 0;
+    JsonGetInt64Loose(j, "room_id", &room_id);
+    std::string session_id;
+    JsonGetString(j, "session_id", &session_id);
+    std::string client_msg_id;
+    JsonGetString(j, "client_msg_id", &client_msg_id);
+
+    // 兼容基础版 e2e：空/无目标请求按未知路径处理。
+    if (to_uid <= 0 && gid <= 0 && room_id <= 0 && session_id.empty()) {
+        finish_error(ctx, 404, "message target required");
+        co_return;
+    }
+    if (room_id > 0 || session_id.starts_with("room:")) {
+        finish_error(ctx, 400, "chatroom send not supported");
+        co_return;
+    }
+
+    SeriesWork* series = request_series(ctx);
+    UpstreamSendFlow::Request req;
+    req.from = UserId{user_id};
+    req.client_msg_id = client_msg_id;
+    req.content_json = ctx->body;
+
+    if (gid > 0 ||
+        (!session_id.empty() && ParseGroupSessionId(session_id).has_value())) {
+        if (gid <= 0) {
+            gid = ParseGroupSessionId(session_id).value_or(0);
+        }
+        if (gid <= 0) {
+            finish_error(ctx, 400, "invalid group_id");
+            co_return;
+        }
+        if (!deps_.groups) {
+            finish_error(ctx, 500, "group store unavailable");
+            co_return;
+        }
+        auto [ok, found, member, err] =
+            co_await co::Await<bool, bool, GroupMemberState, std::string>(
+                [&](auto done) {
+                    deps_.groups->GetMember(series, gid, user_id,
+                                            std::move(done));
+                });
+        if (!ok) {
+            finish_error(ctx, 500,
+                         fmt::format("query group member failed: {}", err));
+            co_return;
+        }
+        if (!found) {
+            finish_error(ctx, 403, "forbidden: not a group member");
+            co_return;
+        }
+        auto [lok, ids, lerr] =
+            co_await co::Await<bool, std::vector<int64_t>, std::string>(
+                [&](auto done) {
+                    deps_.groups->ListMemberIds(series, gid, std::move(done));
+                });
+        if (!lok) {
+            finish_error(ctx, 500,
+                         fmt::format("list group members failed: {}", lerr));
+            co_return;
+        }
+        req.scene = SCENE_GROUP;
+        req.group_id = gid;
+        req.session_id = MakeGroupSessionId(gid);
+        req.targets.reserve(ids.size());
+        for (int64_t uid : ids) {
+            if (uid <= 0) continue;
+            req.targets.push_back({UserId{uid}, uid == user_id});
+        }
+    } else {
+        int64_t peer_id = to_uid;
+        if (peer_id <= 0 && !session_id.empty()) {
+            const auto peers = ParseSingleSessionPeers(session_id);
+            if (!peers) {
+                finish_error(ctx, 400, "invalid session_id format");
+                co_return;
+            }
+            const UserId self{user_id};
+            if (self != peers->low && self != peers->high) {
+                finish_error(ctx, 403, "forbidden: not a session member");
+                co_return;
+            }
+            peer_id = (self == peers->low ? peers->high : peers->low).value();
+        }
+        const UserId from{user_id};
+        const UserId to{peer_id};
+        if (!from.valid() || !to.valid()) {
+            finish_error(ctx, 400, "to_user_id must be positive");
+            co_return;
+        }
+        req.scene = SCENE_SINGLE;
+        req.to = to;
+        req.peer = to;
+        req.session_id = MakeSingleSessionId(from, to);
+        req.targets.push_back({to, false});
+        if (from != to) {
+            req.targets.push_back({from, true});
+        } else {
+            req.targets[0].from_self = true;
+        }
+    }
+
+    UpstreamSendFlow::Deps deps;
+    deps.redis = deps_.redis;
+    deps.producer = deps_.producer;
+    deps.sessions = deps_.sessions;
+    deps.recent = &conversations_;
+    deps.rate_gate = &send_rate_;
+    deps.idemp_pending_ttl_sec = idemp_pending_ttl_sec_;
+    deps.idemp_done_ttl_sec = idemp_done_ttl_sec_;
+    deps.seq_lease_batch = seq_lease_batch_;
+
+    auto flow = UpstreamSendFlow::Create(deps, series, std::move(req));
+    flow->set_on_done([ctx](int code, const std::string& message,
+                            const ChatMessage& chat) {
+        if (code == 0) {
+            JsonObj data;
+            data.I64("msg_seq", chat.msg_seq())
+                .Str("msg_id", chat.msg_id())
+                .Str("session_id", chat.session_id())
+                .Str("client_msg_id", chat.client_msg_id());
+            finish_json(ctx, 0, "ok", data.Dump());
+        } else if (code == 1007) {
+            detail::finish_rate_limited(ctx, 0, message);
+        } else {
+            finish_error(ctx, code > 0 ? code : 500, message);
+        }
+    });
+    flow->Start();
+}
+
 }  // namespace zvcast

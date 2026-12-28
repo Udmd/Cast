@@ -59,6 +59,9 @@ co::Task<void> PushHandler::HandleBatch(SeriesWork* series,
 
 co::Task<void> PushHandler::PushOne(SeriesWork* series,
                                     const PushToCometRequest* record) {
+    // Logic 发送管线拆分出的 persist_only 记录只给 Persist 组落盘。
+    if (record->persist_only()) co_return;
+
     // mark_read 产生的 read_sync：推给本人全部连接（每台 Comet 一条 RPC）。
     if (record->kind() == PUSH_KIND_READ_SYNC) {
         std::vector<int64_t> uids;
@@ -123,6 +126,19 @@ co::Task<void> PushHandler::PushOne(SeriesWork* series,
                         comet_id, uid, record->read_receipt().session_id());
                 }
             }
+        }
+        co_return;
+    }
+
+    // Logic 发送管线已按 Comet 预先路由好的 push_only 记录：comet_id 直接给出
+    // 目标 Comet，targets 也已按该 Comet 过滤，无需再次查 route。
+    if (record->push_only() && !record->comet_id().empty()) {
+        const bool ok =
+            co_await SendWithRetry(series, record->comet_id(), record);
+        if (!ok) {
+            LOG_ERROR("[Push] drop push comet={} msg={} targets={}",
+                      record->comet_id(), record->message().msg_id(),
+                      record->targets_size());
         }
         co_return;
     }
