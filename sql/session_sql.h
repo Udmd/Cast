@@ -37,6 +37,15 @@ inline std::string UpsertGroup(const std::string& session_id, int64_t gid,
         kCols, SqlQuote(session_id), gid, last_msg_seq);
 }
 
+inline std::string UpsertRoom(const std::string& session_id, int64_t room_id,
+                              int64_t last_msg_seq) {
+    return fmt::format(
+        "INSERT INTO `session` ({}) VALUES ({}, 2, 0, 0, {}, {}) "
+        "ON DUPLICATE KEY UPDATE "
+        "last_msg_seq=GREATEST(last_msg_seq, VALUES(last_msg_seq))",
+        kCols, SqlQuote(session_id), room_id, last_msg_seq);
+}
+
 inline std::string DeleteGroupSession(const std::string& session_id) {
     return fmt::format("DELETE FROM `session` WHERE session_id={}",
                        SqlQuote(session_id));

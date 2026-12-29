@@ -42,6 +42,11 @@ class WsServer {
                      const std::string& src_comet_id,
                      const std::string& src_conn_id);
     void PushToUsers(const ChatMessage& msg, const std::vector<int64_t>& user_ids);
+    // 聊天室本机扇出：发给本机该房间所有在线用户（含发送方连接）的全部连接。
+    // 源 Comet 在 Logic ACK 后直接调用；其它 Comet 由 Job Push 调 PushToComet 进入。
+    void PushToRoom(int64_t room_id, const ChatMessage& msg,
+                    const std::string& src_comet_id,
+                    const std::string& src_conn_id);
 
     // read_sync 帧推给用户在本机的全部连接。
     void PushReadSync(int64_t user_id, const std::string& session_id,
@@ -62,6 +67,11 @@ class WsServer {
     void HandleClose(const std::shared_ptr<WsConnContext>& ctx);
     void HandleText(ConnToken token, int64_t user_id, const std::string& conn_id,
                     const std::string& payload);
+    void HandleChatroomJoin(ConnToken token, int64_t user_id,
+                            const std::string& conn_id, int64_t room_id,
+                            const std::string& client_msg_id);
+    void HandleChatroomLeave(ConnToken token, int64_t user_id,
+                             const std::string& conn_id, int64_t room_id);
     void SendText(ConnToken token, std::string payload);
     void SendTextMany(const std::vector<ConnRef>& targets,
                       std::shared_ptr<const std::string> payload,

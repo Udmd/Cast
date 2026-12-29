@@ -35,6 +35,13 @@ class PushHandler {
     co::Task<void> HandleBatch(SeriesWork* series, std::vector<std::string> values,
                                KafkaConsumer::Done done);
     co::Task<void> PushOne(SeriesWork* series, const PushToCometRequest* record);
+    // 聊天室扇出：扩散模式经 Registry::List（静态 comet_targets）列出 Comet，
+    // 跳过 src_comet_id 后并发推送；定向模式直接发给 record.comet_id。
+    co::Task<void> ExpandRoomFanout(SeriesWork* series,
+                                    const PushToCometRequest* record);
+    co::Task<void> SendRoomRecordToComet(SeriesWork* series,
+                                         std::string comet_id,
+                                         const PushToCometRequest* record);
     co::Task<bool> SendWithRetry(SeriesWork* series, std::string comet_id,
                                  const PushToCometRequest* req);
 
@@ -44,5 +51,8 @@ class PushHandler {
     CometSrpcClient client_;
     KafkaConsumer consumer_;
 };
+
+// 兼容完整版命名（任务/文档中提到的 PushHandlerSrpc）。
+using PushHandlerSrpc = PushHandler;
 
 }  // namespace zvcast

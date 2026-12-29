@@ -17,6 +17,13 @@ bool ParseUpstreamMessage(const std::string& json_str,
     JsonGetString(d, "session_id", &parsed.session_id);
     JsonGetInt64Loose(d, "msg_seq", &parsed.msg_seq);
     JsonGetInt64Loose(d, "group_id", &parsed.group_id);
+    JsonGetInt64Loose(d, "room_id", &parsed.room_id);
+    if (parsed.room_id <= 0 && parsed.session_id.starts_with("room:")) {
+        int64_t rid = 0;
+        if (JsonParseInt64Text(parsed.session_id.substr(5), &rid) && rid > 0) {
+            parsed.room_id = rid;
+        }
+    }
 
     if (parsed.type.empty() && parsed.to_user_id <= 0) return false;
     *meta = std::move(parsed);

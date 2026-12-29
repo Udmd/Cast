@@ -27,15 +27,15 @@ CREATE TABLE IF NOT EXISTS `user` (
   UNIQUE KEY `uk_account` (`account`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- 会话表。基础版只有单聊；type / room_id 留给 v0.4 聊天室。
+-- 会话表。type: 0=单聊, 1=群聊, 2=聊天室（session_id='room:{room_id}'，room_id 对应 room.id）。
 -- last_msg_seq 是已落盘水位（persisted），只由 Job Persist 用 GREATEST 抬高。
 CREATE TABLE IF NOT EXISTS `session` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
   `session_id` VARCHAR(128) NOT NULL,      -- single:{min_uid}:{max_uid}
-  `type` TINYINT NOT NULL DEFAULT 0,       -- 0=single
+  `type` TINYINT NOT NULL DEFAULT 0,       -- 0=single, 1=group, 2=room
   `user1_id` BIGINT DEFAULT 0,             -- 单聊较小 uid
   `user2_id` BIGINT DEFAULT 0,             -- 单聊较大 uid
-  `room_id` BIGINT DEFAULT 0,              -- 基础版恒为 0
+  `room_id` BIGINT DEFAULT 0,              -- 聊天室房间 id（type=2）
   `last_msg_seq` BIGINT NOT NULL DEFAULT 0,
   `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
@@ -85,6 +85,11 @@ CREATE TABLE IF NOT EXISTS `room_member` (
   PRIMARY KEY (`room_id`, `user_id`),
   KEY `idx_user` (`user_id`, `room_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 演示聊天室（room_id=1001）及 owner alice(uid=1) 的订阅关系。
+INSERT IGNORE INTO `room` (`id`, `name`, `description`, `owner_id`, `max_members`) VALUES
+(1001, '演示聊天室', '演示用默认聊天室', 1, 0);
+INSERT IGNORE INTO `room_member` (`room_id`, `user_id`) VALUES (1001, 1);
 
 -- 群资料与持久成员。type=1 的会话 session_id = group:{gid}，room_id = gid。
 CREATE TABLE IF NOT EXISTS `group_info` (

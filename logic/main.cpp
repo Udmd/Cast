@@ -128,7 +128,7 @@ int RunLogic(const Config& cfg) {
 
     // RPC 与 HTTP 共用同一套 Redis / Kafka / DAO；Logic 进程本身无状态。
     LogicSrpcService rpc(&redis, &producer, &message_dao, &group_dao,
-                         &group_cache, &session_dao, cfg);
+                         &group_cache, &session_dao, &room_dao, cfg);
     if (!rpc.Start(cfg.listen_addr, cfg.listen_port)) {
         LOG_ERROR("Failed to start Logic srpc server");
         return 1;

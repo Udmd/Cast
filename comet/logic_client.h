@@ -22,6 +22,21 @@ class LogicClient {
         std::function<void(bool ok, UpstreamMessageReply reply)> cb) = 0;
     virtual void ReportOffline(int64_t uid, const std::string& conn_id,
                                std::function<void(bool ok)> cb) = 0;
+
+    // 聊天室在线上报（默认空实现，便于单测 mock 只覆盖需要的接口）。
+    // cb 参数是业务错误码：0=成功，403=非订阅者，409=stale fencing，503=依赖失败。
+    virtual void ReportRoomJoin(int64_t user_id, int64_t room_id,
+                                const std::string& comet_id,
+                                const std::string& conn_id,
+                                std::function<void(int code)> cb) {
+        if (cb) cb(0);
+    }
+    virtual void ReportRoomLeave(int64_t user_id, int64_t room_id,
+                                 const std::string& comet_id,
+                                 const std::string& conn_id,
+                                 std::function<void(int code)> cb) {
+        if (cb) cb(0);
+    }
 };
 
 }  // namespace zvcast

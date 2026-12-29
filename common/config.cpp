@@ -169,6 +169,11 @@ Config LoadConfig(const std::string& path) {
             cfg.group_max_members = as_int(cfg.group_max_members);
         else if (key == "group_member_cache_ms")
             cfg.group_member_cache_ms = as_int(cfg.group_member_cache_ms);
+        else if (key == "room_fanout_broadcast")
+            cfg.room_fanout_broadcast = ParseBoolOr(
+                key, value, cfg.room_fanout_broadcast);
+        else if (key == "room_cache_ttl_ms")
+            cfg.room_cache_ttl_ms = as_int(cfg.room_cache_ttl_ms);
         else if (key == "seq_lease_batch")
             cfg.seq_lease_batch = as_int(cfg.seq_lease_batch);
         else if (key == "idemp_pending_ttl_sec")

@@ -5,6 +5,7 @@
 #include "logging.h"
 #include "logic_handler.h"
 #include "message_dao.h"
+#include "room_dao.h"
 #include "wf_runtime.h"
 #include "zvcast.srpc.h"
 
@@ -14,9 +15,9 @@ class LogicSrpcService::Impl : public LogicService::Service {
    public:
     Impl(RedisStore* redis, KafkaProducer* producer, MessageDao* messages,
          GroupDao* groups, GroupCache* group_cache, SessionDao* sessions,
-         const Config& cfg)
+         RoomDao* rooms, const Config& cfg)
         : handler_(redis, producer, messages, groups, group_cache, sessions,
-                   cfg) {}
+                   rooms, cfg) {}
 
     // 协程在当前线程立刻开跑，第一次 co_await 时把 Redis / Kafka 任务挂到
     // ctx->get_series() 上返回；series 跑完 srpc 才回包。
@@ -34,6 +35,18 @@ class LogicSrpcService::Impl : public LogicService::Service {
     void UserOffline(UserOfflineRequest* request, SimpleReply* response,
                      srpc::RPCContext* ctx) override {
         co::Spawn(handler_.UserOffline(ctx->get_series(), request, response));
+    }
+
+    void ReportRoomJoin(ReportRoomJoinRequest* request,
+                        ReportRoomJoinReply* response,
+                        srpc::RPCContext* ctx) override {
+        co::Spawn(handler_.ReportRoomJoin(ctx->get_series(), request, response));
+    }
+
+    void ReportRoomLeave(ReportRoomLeaveRequest* request, SimpleReply* response,
+                         srpc::RPCContext* ctx) override {
+        co::Spawn(
+            handler_.ReportRoomLeave(ctx->get_series(), request, response));
     }
 
     bool Start(const std::string& addr, int port) {
@@ -70,9 +83,9 @@ class LogicSrpcService::Impl : public LogicService::Service {
 LogicSrpcService::LogicSrpcService(RedisStore* redis, KafkaProducer* producer,
                                    MessageDao* messages, GroupDao* groups,
                                    GroupCache* group_cache, SessionDao* sessions,
-                                   const Config& cfg)
+                                   RoomDao* rooms, const Config& cfg)
     : impl_(std::make_unique<Impl>(redis, producer, messages, groups,
-                                   group_cache, sessions, cfg)) {}
+                                   group_cache, sessions, rooms, cfg)) {}
 
 LogicSrpcService::~LogicSrpcService() { Stop(); }
 

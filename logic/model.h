@@ -25,6 +25,7 @@ struct User {
 enum class SessionType {
     kSingle = 0,
     kGroup = 1,
+    kRoom = 2,
 };
 
 // 会话 ID 约定（Redis / MySQL / Kafka 共用同一套字符串）：
@@ -62,6 +63,14 @@ inline std::optional<int64_t> ParsePositiveId(std::string_view text) {
     return value;
 }
 
+inline std::optional<RoomId> ParseRoomSessionId(std::string_view session_id) {
+    if (!session_id.starts_with(kRoomSessionPrefix)) return std::nullopt;
+    session_id.remove_prefix(kRoomSessionPrefix.size());
+    const auto id = ParsePositiveId(session_id);
+    if (!id) return std::nullopt;
+    return RoomId{*id};
+}
+
 inline std::optional<int64_t> ParseGroupSessionId(std::string_view session_id) {
     if (!session_id.starts_with(kGroupSessionPrefix)) return std::nullopt;
     session_id.remove_prefix(kGroupSessionPrefix.size());
@@ -90,7 +99,7 @@ struct Session {
     SessionType type{SessionType::kSingle};
     int64_t user1_id{0};      // 单聊较小 uid；其它场景为 0
     int64_t user2_id{0};      // 单聊较大 uid
-    int64_t room_id{0};       // 基础版恒为 0（v0.4 聊天室）
+    int64_t room_id{0};       // 聊天室房间 id（type=2）
     int64_t last_msg_seq{0};  // MySQL 已落盘水位 persisted，不是 Redis issued
 };
 

@@ -62,6 +62,12 @@ co::Task<void> PushHandler::PushOne(SeriesWork* series,
     // Logic 发送管线拆分出的 persist_only 记录只给 Persist 组落盘。
     if (record->persist_only()) co_return;
 
+    // 聊天室消息：扩散记录或定向记录统一走 ExpandRoomFanout。
+    if (record->scene() == SCENE_CHATROOM || record->room_id() > 0) {
+        co_await ExpandRoomFanout(series, record);
+        co_return;
+    }
+
     // mark_read 产生的 read_sync：推给本人全部连接（每台 Comet 一条 RPC）。
     if (record->kind() == PUSH_KIND_READ_SYNC) {
         std::vector<int64_t> uids;
@@ -201,6 +207,50 @@ co::Task<void> PushHandler::PushOne(SeriesWork* series,
             LOG_ERROR("[Push] drop push comet={} msg={} targets={}", comet_id,
                       record->message().msg_id(), specs.size());
         }
+    }
+}
+
+co::Task<void> PushHandler::SendRoomRecordToComet(
+    SeriesWork* series, std::string comet_id,
+    const PushToCometRequest* record) {
+    if (!record || comet_id.empty()) co_return;
+    const bool ok = co_await SendWithRetry(series, comet_id, record);
+    if (!ok) {
+        LOG_ERROR("[Push] drop room push comet={} msg={} room={}", comet_id,
+                  record->message().msg_id(), record->room_id());
+    }
+}
+
+co::Task<void> PushHandler::ExpandRoomFanout(
+    SeriesWork* series, const PushToCometRequest* record) {
+    if (!record || !series) co_return;
+    std::vector<std::string> targets;
+    if (!record->comet_id().empty()) {
+        // 定向兼容模式：record 已指定目标 Comet（Logic 已排除 origin_comet）。
+        targets.push_back(record->comet_id());
+    } else {
+        // 扩散模式：Registry::List 列出全部 Comet（当前为静态 comet_targets），
+        // 跳过来源 Comet —— 源 Comet 已在 Logic ACK 后本机 PushToRoom。
+        const std::string& src = record->src_comet_id();
+        for (const auto& [comet_id, addr] : comet_addrs_) {
+            (void)addr;
+            if (!src.empty() && comet_id == src) continue;
+            targets.push_back(comet_id);
+        }
+    }
+    if (targets.empty()) co_return;
+    const bool fanout_ok = co_await co::Await<bool>([&](auto done) {
+        const bool started = series_fanout(
+            series, targets.size(),
+            [done]() mutable { done(true); },
+            [&](SeriesWork* branch, size_t i) {
+                co::Spawn(SendRoomRecordToComet(branch, targets[i], record));
+            });
+        if (!started) done(false);
+    });
+    if (!fanout_ok) {
+        LOG_ERROR("[Push] ExpandRoomFanout failed room={} msg={}",
+                  record->room_id(), record->message().msg_id());
     }
 }
 

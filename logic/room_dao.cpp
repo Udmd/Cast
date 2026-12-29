@@ -94,4 +94,91 @@ void RoomDao::CreateRoom(SeriesWork* cur, const std::string& name,
                 });
         });
 }
+void RoomDao::JoinRoom(SeriesWork* cur, int64_t room_id, int64_t user_id,
+                       BoolDone cb) {
+    if (mysql_url_.empty() || room_id <= 0 || user_id <= 0) {
+        if (cb) cb(false, "invalid arguments");
+        return;
+    }
+    push_mysql_query(
+        cur, mysql_url_, sql::room::InsertMember(room_id, user_id),
+        [cb = std::move(cb)](WFMySQLTask*, const MySQLQueryResult& r) {
+            if (!cb) return;
+            cb(r.success, r.success ? std::string()
+                                    : (r.error_msg.empty()
+                                           ? std::string("join room failed")
+                                           : r.error_msg));
+        });
+}
+
+void RoomDao::LeaveRoom(SeriesWork* cur, int64_t room_id, int64_t user_id,
+                        BoolDone cb) {
+    if (mysql_url_.empty() || room_id <= 0 || user_id <= 0) {
+        if (cb) cb(false, "invalid arguments");
+        return;
+    }
+    push_mysql_query(
+        cur, mysql_url_, sql::room::DeleteMember(room_id, user_id),
+        [cb = std::move(cb)](WFMySQLTask*, const MySQLQueryResult& r) {
+            if (!cb) return;
+            cb(r.success, r.success ? std::string()
+                                    : (r.error_msg.empty()
+                                           ? std::string("leave room failed")
+                                           : r.error_msg));
+        });
+}
+
+void RoomDao::IsMember(SeriesWork* cur, int64_t room_id, int64_t user_id,
+                       MemberDone cb) {
+    if (mysql_url_.empty() || room_id <= 0 || user_id <= 0) {
+        if (cb) cb(true, false, {});
+        return;
+    }
+    push_mysql_query(
+        cur, mysql_url_, sql::room::SelectMember(room_id, user_id),
+        [cb = std::move(cb)](WFMySQLTask*, const MySQLQueryResult& r) {
+            if (!cb) return;
+            if (!r.success) {
+                cb(false, false,
+                   r.error_msg.empty() ? "query room member failed"
+                                       : r.error_msg);
+                return;
+            }
+            cb(true, !r.rows.empty(), {});
+        });
+}
+
+void RoomDao::ListUserRooms(SeriesWork* cur, int64_t user_id, ListDone cb) {
+    if (mysql_url_.empty() || user_id <= 0) {
+        if (cb) cb(false, {}, "invalid arguments");
+        return;
+    }
+    push_mysql_query(
+        cur, mysql_url_, sql::room::ListUserRooms(user_id),
+        [cb = std::move(cb)](WFMySQLTask*, const MySQLQueryResult& r) {
+            if (!cb) return;
+            if (!r.success) {
+                cb(false, {},
+                   r.error_msg.empty() ? "list user rooms failed"
+                                       : r.error_msg);
+                return;
+            }
+            std::vector<UserRoomInfo> out;
+            out.reserve(r.rows.size());
+            for (const auto& row : r.rows) {
+                if (row.size() < 7) continue;
+                UserRoomInfo info;
+                info.room.room_id = CellI64(row[0]);
+                info.room.name = CellStr(row[1]);
+                info.room.description = CellStr(row[2]);
+                info.room.owner_id = CellI64(row[3]);
+                info.room.max_members = static_cast<int>(CellI64(row[4]));
+                info.room.created_at = CellI64(row[5]);
+                info.last_msg_seq = CellI64(row[6]);
+                if (info.room.room_id > 0) out.push_back(std::move(info));
+            }
+            cb(true, std::move(out), {});
+        });
+}
+
 }  // namespace zvcast

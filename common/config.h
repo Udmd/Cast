@@ -57,6 +57,12 @@ struct Config {
     int group_max_members{500};       // 群规模上限，超过建议用聊天室
     int group_member_cache_ms{1000};  // 成员缓存 TTL，上限 1000ms
 
+    // ---- 聊天室房间扇出 ----
+    // true=扩散模式（Logic 写 1 条扩散记录，Job 扇出到其余 Comet）；
+    // false=兼容定向模式（Logic 读 room:{rid}:nodes 按 comet 逐台产记录）。
+    bool room_fanout_broadcast{true};
+    int room_cache_ttl_ms{1000};      // 进程内 room nodes 缓存 TTL
+
     // ---- 会话序号号段 ----
     // 每次向 MySQL 预租的会话序号数量；Redis 丢失时最多跳过未用完的号段。
     int seq_lease_batch{100};

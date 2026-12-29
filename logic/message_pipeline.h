@@ -118,6 +118,9 @@ class UpstreamSendFlow
         std::string comet_id;      // 来源 Comet
         std::string conn_id;       // 来源连接
         std::vector<Target> targets;
+        // 聊天室定向扇出兼容模式（room_fanout_broadcast=false）：缓存的
+        // room:{<rid>}:nodes 列表；扩散模式忽略此字段。
+        std::vector<std::string> room_nodes;
     };
 
     struct Deps {
@@ -168,7 +171,7 @@ class UpstreamSendFlow
     co::Task<void> PrepareMessage(Self self);
     co::Task<void> ProduceAndAck(Self self);
     co::Task<void> PrepareOnBranch(Self self, std::atomic<Next>* next);
-    co::Task<void> CompleteIdempRetry(SeriesWork* series, int64_t uid,
+    co::Task<void> CompleteIdempRetry(SeriesWork* series, UserId uid,
                                       std::string client_msg_id,
                                       std::string owner, std::string packed);
 

@@ -1,8 +1,10 @@
 #pragma once
 
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 
 #include "co_task.h"
 #include "config.h"
@@ -14,6 +16,7 @@
 #include "message_pipeline.h"
 #include "rate_limit.h"
 #include "redis_store.h"
+#include "room_dao.h"
 #include "series_push.h"
 #include "zvcast.pb.h"
 
@@ -28,10 +31,10 @@ class LogicHandler {
    public:
     LogicHandler(RedisStore* redis, KafkaProducer* producer, MessageDao* messages,
                  GroupDao* groups, GroupCache* group_cache, SessionDao* sessions,
-                 const Config& cfg);
+                 RoomDao* rooms, const Config& cfg);
     LogicHandler(RedisStore* redis, KafkaProducer* producer)
         : LogicHandler(redis, producer, nullptr, nullptr, nullptr, nullptr,
-                       Config{}) {}
+                       nullptr, Config{}) {}
 
     // GET token:<token> → uid，再 HSET route:<uid> conn_id comet_id。
     co::Task<void> VerifyToken(SeriesWork* series, const VerifyTokenRequest* req,
@@ -46,12 +49,25 @@ class LogicHandler {
     co::Task<void> UserOffline(SeriesWork* series, const UserOfflineRequest* req,
                                SimpleReply* resp);
 
+    // 聊天室在线上报：fencing + room_member 资格 + Redis RoomJoinAtomic。
+    co::Task<void> ReportRoomJoin(SeriesWork* series,
+                                  const ReportRoomJoinRequest* req,
+                                  ReportRoomJoinReply* resp);
+    co::Task<void> ReportRoomLeave(SeriesWork* series,
+                                   const ReportRoomLeaveRequest* req,
+                                   SimpleReply* resp);
+
    private:
     co::Task<void> SendChat(SeriesWork* series, const UpstreamTarget& target,
                             UpstreamMessageReply* resp);
     co::Task<void> SendGroupChat(SeriesWork* series,
                                  const UpstreamTarget& target,
                                  UpstreamMessageReply* resp);
+    co::Task<void> SendChatroom(SeriesWork* series,
+                                const UpstreamTarget& target,
+                                UpstreamMessageReply* resp);
+    co::Task<std::optional<std::vector<std::string>>> GetRoomNodesCached(
+        SeriesWork* series, int64_t room_id);
     co::Task<std::optional<std::vector<int64_t>>> LoadGroupMembers(
         SeriesWork* series, int64_t gid);
     co::Task<void> HandleRecall(SeriesWork* series,
@@ -74,6 +90,7 @@ class LogicHandler {
     GroupDao* groups_;         // 群成员校验 / 群扇出 targets
     GroupCache* group_cache_;  // 进程内群成员缓存（TTL ≤ 1s，写路径失效）
     SessionDao* sessions_;     // 会话序号 MySQL 号段预租
+    RoomDao* rooms_;           // 聊天室房间与订阅关系
     ConversationStore recent_store_;  // session:{sid}:recent 热窗口
     SendRateGate send_rate_;   // 每用户 / 每会话发送令牌桶
     int recall_window_sec_{120};
@@ -81,6 +98,14 @@ class LogicHandler {
     int idemp_pending_ttl_sec_{30};
     int idemp_done_ttl_sec_{86400};
     int64_t seq_lease_batch_{100};
+    bool room_fanout_broadcast_{true};
+    int room_cache_ttl_ms_{1000};
+    struct RoomNodesCacheEntry {
+        int64_t expire_ms{0};
+        std::vector<std::string> nodes;
+    };
+    std::mutex room_nodes_mu_;
+    std::unordered_map<int64_t, RoomNodesCacheEntry> room_nodes_cache_;
     std::set<int64_t> admin_user_ids_;
     std::map<std::string, std::string> comet_addrs_;  // comet_id → host:port
     CometSrpcClient comet_client_;  // typing 直连目标 Comet Push RPC

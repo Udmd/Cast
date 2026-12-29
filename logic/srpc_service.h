@@ -10,6 +10,7 @@ class GroupDao;
 class KafkaProducer;
 class MessageDao;
 class RedisStore;
+class RoomDao;
 class SessionDao;
 struct Config;
 
@@ -19,7 +20,7 @@ class LogicSrpcService {
     LogicSrpcService(RedisStore* redis, KafkaProducer* producer,
                      MessageDao* messages, GroupDao* groups,
                      GroupCache* group_cache, SessionDao* sessions,
-                     const Config& cfg);
+                     RoomDao* rooms, const Config& cfg);
     ~LogicSrpcService();
 
     bool Start(const std::string& addr, int port);

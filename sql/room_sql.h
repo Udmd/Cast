@@ -32,6 +32,28 @@ inline std::string InsertMember(int64_t room_id, int64_t user_id) {
         room_id, user_id);
 }
 
+inline std::string DeleteMember(int64_t room_id, int64_t user_id) {
+    return fmt::format(
+        "DELETE FROM room_member WHERE room_id={} AND user_id={}",
+        room_id, user_id);
+}
+
+inline std::string SelectMember(int64_t room_id, int64_t user_id) {
+    return fmt::format(
+        "SELECT 1 FROM room_member WHERE room_id={} AND user_id={} LIMIT 1",
+        room_id, user_id);
+}
+
+inline std::string ListUserRooms(int64_t user_id) {
+    return fmt::format(
+        "SELECT r.id, r.name, r.description, r.owner_id, r.max_members, "
+        "UNIX_TIMESTAMP(r.created_at), COALESCE(s.last_msg_seq, 0) "
+        "FROM room_member rm JOIN room r ON r.id=rm.room_id "
+        "LEFT JOIN `session` s ON s.session_id=CONCAT('room:', r.id) "
+        "WHERE rm.user_id={} ORDER BY r.id ASC",
+        user_id);
+}
+
 }  // namespace room
 }  // namespace sql
 }  // namespace zvcast

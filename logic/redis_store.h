@@ -3,13 +3,20 @@
 #include "co_task.h"
 #include "redis_reply.h"
 #include "series_push.h"
+#include "strong_id.h"
 
+#include <array>
+#include <cstddef>
+#include <atomic>
+#include <coroutine>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -21,6 +28,59 @@ class RedisValue;
 }
 
 namespace zvcast {
+
+// Lua 脚本 SHA 的线程安全不可变快照。
+// Get() 在锁内只拷贝 shared_ptr<const std::string>（原子引用计数，零堆分配）；
+// Set() 构造全新的 const std::string 快照整体替换；
+// ClearIf(used) 按指针相等比较，只清理自己刚触发 NOSCRIPT 用过的旧快照，
+// 不会误清其它线程刚加载成功的新快照。旧快照由持有它的协程帧保活。
+class ScriptSha {
+   public:
+    using Snapshot = std::shared_ptr<const std::string>;
+
+    ScriptSha() = default;
+    ScriptSha(const ScriptSha&) = delete;
+    ScriptSha& operator=(const ScriptSha&) = delete;
+
+    Snapshot Get() const;
+    void Set(std::string sha);
+    void ClearIf(const Snapshot& used);
+
+   private:
+    mutable std::mutex mu_;
+    Snapshot snap_;
+};
+
+// 变参折叠：全程移动构造 std::string，避开 std::initializer_list 强制拷贝。
+template <typename... S>
+std::vector<std::string> Strings(S&&... args) {
+    std::vector<std::string> out;
+    out.reserve(sizeof...(S));
+    if constexpr (sizeof...(S) > 0) {
+        (out.emplace_back(std::forward<S>(args)), ...);
+    }
+    return out;
+}
+
+// Redis 命令参数：命令名 cmd 与参数表 params 分离存放。
+// EVAL/EVALSHA 时 params = {sha, numkeys, key..., argv...}；
+// NOSCRIPT 重载只需原地替换 params[0]。
+struct RedisArgv {
+    std::string cmd;
+    std::vector<std::string> params;
+
+    RedisArgv() = default;
+    RedisArgv(std::string command, std::vector<std::string> args)
+        : cmd(std::move(command)), params(std::move(args)) {}
+
+    template <typename... S>
+    static RedisArgv Make(std::string command, S&&... args) {
+        RedisArgv a;
+        a.cmd = std::move(command);
+        a.params = Strings(std::forward<S>(args)...);
+        return a;
+    }
+};
 
 // 单机 Redis，走 workflow WFRedisTask。全部接口是协程：任务挂在调用方 series 上，
 // 调用方当场 co_await。请求路径禁止 WaitGroup.wait；只有 Init 在主线程同步 PING。
@@ -43,6 +103,9 @@ namespace zvcast {
 //   idemp:{<uid>}:<cid>         HASH    消息幂等状态机
 class RedisStore {
    public:
+    using ScriptSha = ::zvcast::ScriptSha;
+    static constexpr size_t kLuaScriptCount = 20;
+
     // ---- 消息幂等状态机 ----
     // Claim 六态结果用 std::variant：第 0 个备选固定为 Error（默认构造安全）。
     // 仅 Prepared 拥有 {owner, packed}、仅 Done 拥有 {packed}；其余状态为空结构。
@@ -272,27 +335,60 @@ class RedisStore {
     co::Task<bool> TryAcquireThrottle(SeriesWork* cur, std::string key,
                                       int ttl_seconds);
 
+    // 幂等四接口：直接协程，按值接收强类型 UserId，无 co::Await 桥接。
     // Claim：key 不存在时写入 CLAIMED(fingerprint, owner) 并设置 pending TTL；
     // 已存在时按指纹与状态返回冲突 / 在飞 / PREPARED(owner, packed) / DONE(packed)。
+    co::Task<IdempClaimResult> ClaimClientMessage(
+        SeriesWork* cur, UserId user_id, std::string client_msg_id,
+        std::string fingerprint, std::string owner, int pending_ttl_sec);
+    // Prepare：原子校验 owner，把 CLAIMED 推进到 PREPARED 并封存 packed。
+    co::Task<bool> PrepareClientMessage(SeriesWork* cur, UserId user_id,
+                                        std::string client_msg_id,
+                                        std::string owner, std::string packed,
+                                        int pending_ttl_sec);
+    // Complete：Kafka acks=all 后把 PREPARED 推进到 DONE（保存 packed）。
+    co::Task<bool> CompleteClientMessage(SeriesWork* cur, UserId user_id,
+                                         std::string client_msg_id,
+                                         std::string owner, std::string packed,
+                                         int done_ttl_sec);
+    // Abort：仅在仍为 CLAIMED 且 owner 相等时删除 key；绝不 DECR 序号。
+    co::Task<bool> AbortClientMessage(SeriesWork* cur, UserId user_id,
+                                      std::string client_msg_id,
+                                      std::string owner);
+    // 兼容旧签名（裸 int64_t），内部转 UserId 后走上面四接口。
     co::Task<IdempClaimResult> ClaimIdempotency(SeriesWork* cur, int64_t user_id,
                                                 std::string client_msg_id,
                                                 std::string fingerprint,
                                                 std::string owner,
                                                 int pending_ttl_sec);
-    // Prepare：原子校验 owner，把 CLAIMED 推进到 PREPARED 并封存 packed。
     co::Task<bool> PrepareIdempotency(SeriesWork* cur, int64_t user_id,
                                       std::string client_msg_id,
                                       std::string owner, std::string packed,
                                       int pending_ttl_sec);
-    // Complete：Kafka acks=all 后把 PREPARED 推进到 DONE（保存 packed）。
     co::Task<bool> CompleteIdempotency(SeriesWork* cur, int64_t user_id,
                                        std::string client_msg_id,
                                        std::string owner, std::string packed,
                                        int done_ttl_sec);
-    // Abort：仅在仍为 CLAIMED 且 owner 相等时删除 key；绝不 DECR 序号。
     co::Task<bool> AbortIdempotency(SeriesWork* cur, int64_t user_id,
                                     std::string client_msg_id,
                                     std::string owner);
+
+    // 聊天室在线索引：room:{<rid>}:online SET（comet|uid）+ room:{<rid>}:nodes SET。
+    // 原子 SADD/SREM 并维护 nodes：离开后该 Comet 在房间已无在线用户时自动摘除。
+    co::Task<bool> RoomJoinAtomic(SeriesWork* cur, int64_t room_id,
+                                  int64_t user_id, std::string comet_id);
+    co::Task<bool> RoomLeaveAtomic(SeriesWork* cur, int64_t room_id,
+                                   int64_t user_id, std::string comet_id);
+    // 实时在线人数（SCARD）；nullopt = Redis 出错（HTTP 层必须 500，不得回退订阅人数）。
+    co::Task<std::optional<int64_t>> GetRoomOnlineCount(SeriesWork* cur,
+                                                        int64_t room_id);
+    // 当前承载该房间在线用户的 Comet 列表；nullopt = Redis 出错。
+    co::Task<std::optional<std::vector<std::string>>> GetRoomNodes(
+        SeriesWork* cur, int64_t room_id);
+    // HGET route:{uid}:conns conn_id → comet_id；nullopt = Redis 出错，
+    // 空串 = 连接路由不存在/已失效（fencing 失败）。
+    co::Task<std::optional<std::string>> GetConnComet(
+        SeriesWork* cur, int64_t user_id, std::string conn_id);
 
     // 撤回计数辅助：special:<sid> ZSET 记录被撤回原消息序号与撤回控制消息序号
     // （它们不计入未读）；recall:user:<uid> SET 标记该用户有撤回的会话。
@@ -311,13 +407,104 @@ class RedisStore {
         bool ok{false};  // false：传输失败 / 超时 / Redis 返回错误
         RedisReply reply;
     };
-    struct Cmd {
-        std::string name;                 // SETEX / GET / HSET ...
-        std::vector<std::string> params;  // 不含命令名
+
+    enum class LuaScript : size_t {
+        RouteAdd = 0,
+        RouteRemove,
+        SeqTryNext,
+        SeqApplyLease,
+        SeqReset,
+        RecentAdd,
+        RecentAckTrim,
+        ReadSeqSet,
+        IdempClaim,
+        IdempPrepare,
+        IdempComplete,
+        IdempAbort,
+        HotAdd,
+        HotUserTouch,
+        HotRecall,
+        RateLimit,
+        LoginFailure,
+        RecordRecall,
+        RoomJoin,
+        RoomLeave,
     };
-    // cmd 由调用方持有，调用方必须当场 co_await。先建好局部 Cmd 再传指针：
-    // 把花括号列表直接当协程实参传，GCC 11 会 ICE。
-    co::Task<CmdResult> Exec(SeriesWork* cur, const Cmd* cmd);
+
+    // 一次 WFRedisTask 的原生 awaiter：协程帧局部变量；回调只捕获 [this]
+    // （8 字节可平凡拷贝，std::function 小对象内联零分配）。arrived 原子会合
+    // 同步失败与异步回调。
+    struct TaskAwaiter {
+        const std::string& url;
+        const RedisArgv& argv;
+        int timeout_ms{2000};
+        SeriesWork* series{nullptr};
+        bool asking{false};
+
+        bool pushed{false};
+        int state{-1};
+        int error{0};
+        protocol::RedisValue value;
+        std::coroutine_handle<> handle;
+        std::atomic<bool> arrived{false};
+
+        TaskAwaiter(const std::string& u, const RedisArgv& a, int t,
+                    SeriesWork* s, bool ask = false)
+            : url(u), argv(a), timeout_ms(t), series(s), asking(ask) {}
+        TaskAwaiter(const TaskAwaiter&) = delete;
+        TaskAwaiter& operator=(const TaskAwaiter&) = delete;
+
+        bool await_ready() const noexcept { return false; }
+        bool await_suspend(std::coroutine_handle<> h);
+        void await_resume() const noexcept {}
+    };
+
+    // RAII 管理 AcquireRedisConn 配额：Exec / EvalSha 任一路径 co_return 都归还。
+    struct RedisConnSlot {
+        RedisStore* store{nullptr};
+        bool acquired{false};
+        explicit RedisConnSlot(RedisStore* s);
+        ~RedisConnSlot();
+        RedisConnSlot(const RedisConnSlot&) = delete;
+        RedisConnSlot& operator=(const RedisConnSlot&) = delete;
+        bool ok() const noexcept { return acquired; }
+    };
+
+    bool AcquireRedisConn();
+    void ReleaseRedisConn();
+
+    // argv 由调用方持有（协程帧局部变量），必须当场 co_await。
+    co::Task<CmdResult> Exec(SeriesWork* cur, const RedisArgv* argv,
+                             bool allow_error);
+    // 固定 URL 执行（集群 SCRIPT LOAD 到指定 master 用，不做重定向）。
+    co::Task<CmdResult> ExecAt(SeriesWork* cur, const std::string& url,
+                               const RedisArgv* argv, bool allow_error);
+    // EVALSHA 核心：命中脚本 SHA 快照；NOSCRIPT 时 ClearIf + 重新 SCRIPT LOAD，
+    // 仅原地替换 eval.params[0] 后重试。
+    co::Task<CmdResult> EvalSha(SeriesWork* cur, LuaScript id,
+                                RedisArgv eval);
+    co::Task<std::string> ReloadScript(SeriesWork* cur, const char* source);
+    static const char* ScriptSource(LuaScript id);
+
+    // 其余接口的薄包装：变参折叠移动构造 RedisArgv，复用 Exec / EvalSha 核心。
+    template <typename... S>
+    co::Task<CmdResult> PushCommand(SeriesWork* cur, std::string cmd,
+                                    S&&... args) {
+        RedisArgv argv = RedisArgv::Make(std::move(cmd),
+                                         std::forward<S>(args)...);
+        co_return co_await Exec(cur, &argv, false);
+    }
+    co::Task<CmdResult> PushCommand(SeriesWork* cur, RedisArgv argv) {
+        co_return co_await Exec(cur, &argv, false);
+    }
+    template <typename... S>
+    co::Task<CmdResult> PushEvalSha(SeriesWork* cur, LuaScript id,
+                                    S&&... args) {
+        // params[0] 先放占位符，EvalSha 内用当前 SHA 快照原地填入/替换。
+        RedisArgv eval = RedisArgv::Make("EVALSHA", std::string(),
+                                         std::forward<S>(args)...);
+        co_return co_await EvalSha(cur, id, std::move(eval));
+    }
 
     // Cluster 路由辅助。
     std::string NodeUrlForKey(const std::string& key) const;
@@ -334,6 +521,9 @@ class RedisStore {
     mutable std::shared_mutex slot_mu_;
     std::vector<std::string> slot_urls_;
     std::vector<std::string> master_urls_;
+
+    std::array<ScriptSha, kLuaScriptCount> script_shas_;
+    std::atomic<int64_t> active_redis_conns_{0};
 };
 
 }  // namespace zvcast

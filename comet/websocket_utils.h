@@ -12,6 +12,7 @@ struct UpstreamMessageMeta {
     std::string session_id;     // recall / delete / group 目标会话
     int64_t msg_seq{0};         // recall / delete 目标消息序号
     int64_t group_id{0};        // group_chat 群 id
+    int64_t room_id{0};         // chatroom / chatroom_join / chatroom_leave 房间 id
     std::string client_msg_id;  // 客户端生成，ACK 原样带回供匹配
 };
 

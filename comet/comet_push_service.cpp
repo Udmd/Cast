@@ -41,6 +41,11 @@ class CometPushService::Impl : public CometService::Service {
             }
             ws_->PushTyping(uid, tp.session_id(), tp.from_user_id(),
                             tp.to_user_id());
+        } else if (request->scene() == SCENE_CHATROOM ||
+                   request->room_id() > 0) {
+            // 聊天室：本机房间在线索引扇出（源 Comet 本机 fanout 与 Job 扩散同路径）。
+            ws_->PushToRoom(request->room_id(), request->message(),
+                            request->src_comet_id(), request->src_conn_id());
         } else {
             std::vector<PushTarget> targets;
             targets.reserve(request->targets_size());

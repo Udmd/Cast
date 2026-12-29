@@ -84,6 +84,23 @@ Result<UpstreamTarget> ParseUpstreamTarget(const UpstreamMessageRequest& req) {
     t.comet_id = req.comet_id();
     t.conn_id = req.conn_id();
 
+    // 聊天室：scene=CHATROOM / room_id>0 / session_id 形如 room:*。
+    if (req.scene() == SCENE_CHATROOM || req.room_id() > 0 ||
+        req.session_id().starts_with(kRoomSessionPrefix)) {
+        int64_t rid = req.room_id();
+        if (rid <= 0) {
+            if (auto parsed = ParseRoomSessionId(req.session_id())) {
+                rid = parsed->value();
+            }
+        }
+        if (rid <= 0) return Error{400, "room_id must be positive"};
+        const RoomId room{rid};
+        t.scene = SCENE_CHATROOM;
+        t.room = room;
+        t.session_id = MakeRoomSessionId(room);
+        return t;
+    }
+
     // 与 SendUpstream 的原路由口径一致：scene=GROUP / group_id>0 /
     // session_id 形如 group:* 都按群聊处理。
     const bool is_group =
@@ -161,7 +178,8 @@ bool UpstreamSendFlow::Start() {
         return false;
     }
     seq_series_ = request_series_;
-    const bool routes_ready = diffusion_mode_ || routes_preloaded_;
+    const bool routes_ready =
+        diffusion_mode_ || routes_preloaded_ || req_.scene == SCENE_CHATROOM;
     if (routes_preloaded_) {
         routes_ok_.store(true, std::memory_order_release);
     }
@@ -299,8 +317,8 @@ co::Task<bool> UpstreamSendFlow::ClaimClientMessage(Self self) {
         from_uid, static_cast<int>(req_.scene), fingerprint_to,
         req_.room.value(), req_.content_json);
     const RedisStore::IdempClaimResult claim =
-        co_await deps_.redis->ClaimIdempotency(
-            seq_series_, from_uid, req_.client_msg_id, fingerprint,
+        co_await deps_.redis->ClaimClientMessage(
+            seq_series_, req_.from, req_.client_msg_id, fingerprint,
             idemp_owner_, deps_.idemp_pending_ttl_sec);
 
     // 纯分类阶段：std::visit 穷尽 6 态，漏写任一备选直接编译失败。
@@ -375,8 +393,8 @@ co::Task<bool> UpstreamSendFlow::ClaimClientMessage(Self self) {
 co::Task<void> UpstreamSendFlow::AbortClaim(Self self) {
     if (!claim_active_ || !idemp_on_) co_return;
     claim_active_ = false;
-    const bool ok = co_await deps_.redis->AbortIdempotency(
-        seq_series_, req_.from.value(), req_.client_msg_id, idemp_owner_);
+    const bool ok = co_await deps_.redis->AbortClientMessage(
+        seq_series_, req_.from, req_.client_msg_id, idemp_owner_);
     if (!ok) {
         LOG_WARN("AbortIdempotency failed uid={} cid={}",
                  req_.from.value(), req_.client_msg_id);
@@ -390,8 +408,8 @@ co::Task<bool> UpstreamSendFlow::PrepareClientMessage(Self self) {
         SetResultError(500, "pack idempotency state failed");
         co_return false;
     }
-    const bool prepared = co_await deps_.redis->PrepareIdempotency(
-        seq_series_, req_.from.value(), req_.client_msg_id, idemp_owner_,
+    const bool prepared = co_await deps_.redis->PrepareClientMessage(
+        seq_series_, req_.from, req_.client_msg_id, idemp_owner_,
         idemp_packed_, deps_.idemp_pending_ttl_sec);
     if (!prepared) {
         LOG_ERROR("idempotency prepare failed uid={} cid={} session={} seq={}",
@@ -462,6 +480,7 @@ PushToCometRequest UpstreamSendFlow::BuildMessageRecord() const {
     *record.mutable_message() = message_;
     record.set_scene(req_.scene);
     record.set_to_user_id(req_.scene == SCENE_SINGLE ? req_.to.value() : 0);
+    record.set_room_id(req_.room.value());
     record.set_src_comet_id(req_.comet_id);
     record.set_src_conn_id(req_.conn_id);
     for (const auto& t : req_.targets) {
@@ -486,6 +505,24 @@ bool UpstreamSendFlow::BuildKafkaRecords(std::vector<KafkaRecord>* out,
     // 1 条 persist_only：只让 Persist 组落盘，Push 组跳过。
     if (!AppendPersistOnlyRecord(out, base, session_id_)) {
         return fail("serialize kafka record failed");
+    }
+
+    // 聊天室发送：
+    //   扩散模式（默认）：1 条扩散记录 comet_id=""、key=room:{id} 全局保序；
+    //   定向兼容模式：按缓存的 room:{id}:nodes 排除 origin_comet 后逐台产记录，
+    //                 key=room:{id}|<comet_id>。
+    if (req_.scene == SCENE_CHATROOM) {
+        if (diffusion_mode_) {
+            return AppendCometPushRecord(out, base, session_id_, "");
+        }
+        for (const auto& comet : req_.room_nodes) {
+            if (comet.empty() || comet == req_.comet_id) continue;
+            if (!AppendCometPushRecord(out, base, session_id_ + "|" + comet,
+                                       comet)) {
+                return fail("serialize kafka record failed");
+            }
+        }
+        return true;
     }
 
     // 房间扩散：无需路由，Job Push 自行打到全部 Comet。
@@ -565,7 +602,7 @@ co::Task<void> UpstreamSendFlow::ProduceAndAck(Self self) {
             if (!idemp_on_ || idemp_owner_.empty() || idemp_packed_.empty()) {
                 return co::Task<void>{};
             }
-            return CompleteIdempRetry(branch, req_.from.value(),
+            return CompleteIdempRetry(branch, req_.from,
                                       req_.client_msg_id, idemp_owner_,
                                       idemp_packed_);
         });
@@ -598,13 +635,13 @@ co::Task<void> UpstreamSendFlow::CacheRecentOn(SeriesWork* branch) {
 }
 
 co::Task<void> UpstreamSendFlow::CompleteIdempRetry(SeriesWork* series,
-                                                    int64_t uid,
+                                                    UserId uid,
                                                     std::string client_msg_id,
                                                     std::string owner,
                                                     std::string packed) {
     // 参数按值拷贝进协程帧；最多重试 3 次，仍失败只记 ERROR 日志。
     for (int attempt = 0; attempt < 3; ++attempt) {
-        const bool ok = co_await deps_.redis->CompleteIdempotency(
+        const bool ok = co_await deps_.redis->CompleteClientMessage(
             series, uid, client_msg_id, owner, packed,
             deps_.idemp_done_ttl_sec);
         if (ok) co_return;

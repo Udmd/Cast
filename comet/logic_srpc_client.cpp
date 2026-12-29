@@ -126,4 +126,65 @@ void LogicSrpcClient::ReportOffline(int64_t uid, const std::string& conn_id,
         });
 }
 
+void LogicSrpcClient::ReportRoomJoin(int64_t user_id, int64_t room_id,
+                                     const std::string& comet_id,
+                                     const std::string& conn_id,
+                                     std::function<void(int code)> cb) {
+    if (!impl_->client) {
+        if (cb) cb(503);
+        return;
+    }
+    ReportRoomJoinRequest req;
+    req.set_user_id(user_id);
+    req.set_room_id(room_id);
+    req.set_comet_id(comet_id);
+    req.set_conn_id(conn_id);
+    auto* task = impl_->client->create_ReportRoomJoin_task(
+        [cb = std::move(cb)](ReportRoomJoinReply* reply,
+                             srpc::RPCContext* ctx) {
+            int code = 0;
+            const bool transport_ok = ctx && ctx->success();
+            if (!transport_ok || !reply) {
+                code = 503;
+            } else {
+                code = reply->error().code();
+            }
+            if (cb) cb(code);
+        });
+    task->set_receive_timeout(8000);
+    task->set_send_timeout(8000);
+    task->serialize_input(&req);
+    task->start();
+}
+
+void LogicSrpcClient::ReportRoomLeave(int64_t user_id, int64_t room_id,
+                                      const std::string& comet_id,
+                                      const std::string& conn_id,
+                                      std::function<void(int code)> cb) {
+    if (!impl_->client) {
+        if (cb) cb(503);
+        return;
+    }
+    ReportRoomLeaveRequest req;
+    req.set_user_id(user_id);
+    req.set_room_id(room_id);
+    req.set_comet_id(comet_id);
+    req.set_conn_id(conn_id);
+    auto* task = impl_->client->create_ReportRoomLeave_task(
+        [cb = std::move(cb)](SimpleReply* reply, srpc::RPCContext* ctx) {
+            int code = 0;
+            const bool transport_ok = ctx && ctx->success();
+            if (!transport_ok || !reply) {
+                code = 503;
+            } else {
+                code = reply->error().code();
+            }
+            if (cb) cb(code);
+        });
+    task->set_receive_timeout(8000);
+    task->set_send_timeout(8000);
+    task->serialize_input(&req);
+    task->start();
+}
+
 }  // namespace zvcast

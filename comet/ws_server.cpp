@@ -204,10 +204,18 @@ void WsServer::HandleClose(const std::shared_ptr<WsConnContext>& ctx) {
     ctx->closed.store(true, std::memory_order_release);
     // 3. ws = nullptr，别的线程不得再碰
     ctx->ws = nullptr;
-    // 4. RemoveConn（未鉴权 user_id==0 则跳过）
-    if (user_id > 0) registry_->RemoveConn(conn_token, user_id);
-    // 5. 异步上报下线删路由；禁止在 loop 上同步等
+    // 4. RemoveConn（未鉴权 user_id==0 则跳过）；最后一条连接断开时
+    //    自动退出该用户在本机加入的全部房间，并异步上报 RoomLeave。
+    std::vector<int64_t> left_rooms;
+    if (user_id > 0) {
+        left_rooms = registry_->RemoveConnAndRooms(conn_token, user_id);
+    }
+    // 5. 异步上报房间离房与下线删路由；禁止在 loop 上同步等。
     if (user_id > 0 && logic_) {
+        for (int64_t room_id : left_rooms) {
+            logic_->ReportRoomLeave(user_id, room_id, cfg_.comet_id,
+                                    ctx->conn_id, [](int) {});
+        }
         logic_->ReportOffline(user_id, ctx->conn_id, [](bool) {});
     }
 }
@@ -291,6 +299,16 @@ void WsServer::PushToUsers(const ChatMessage& msg,
     PushToUsers(msg, targets, "", "");
 }
 
+void WsServer::PushToRoom(int64_t room_id, const ChatMessage& msg,
+                          const std::string& /*src_comet_id*/,
+                          const std::string& /*src_conn_id*/) {
+    if (room_id <= 0 || !registry_) return;
+    const auto refs = registry_->ConnsInRoom(room_id);
+    if (refs.empty()) return;
+    SendTextMany(refs,
+                 std::make_shared<const std::string>(PayloadFor(msg)));
+}
+
 void WsServer::PushReadSync(int64_t user_id, const std::string& session_id,
                             int64_t read_seq, int64_t unread) {
     if (user_id <= 0 || session_id.empty()) return;
@@ -333,6 +351,61 @@ void WsServer::PushTyping(int64_t user_id, const std::string& session_id,
                  std::make_shared<const std::string>(frame));
 }
 
+// 所属 loop 上执行：先乐观写本机 ConnRegistry 并立即回 ACK；首次入房时
+// 异步向 Logic 上报（fencing + room_member + Redis 在线计数），失败撤销本机进房。
+void WsServer::HandleChatroomJoin(ConnToken token, int64_t user_id,
+                                  const std::string& conn_id, int64_t room_id,
+                                  const std::string& client_msg_id) {
+    if (room_id <= 0) {
+        SendText(token, MakeWsErrorFrame(client_msg_id,
+                                         "room_id must be positive", 400));
+        return;
+    }
+    if (!registry_) return;
+    const bool first = registry_->JoinRoom(user_id, room_id);
+    JsonObj ack;
+    ack.Str("type", "ack").Str("op", "chatroom_join");
+    if (!client_msg_id.empty()) ack.Str("client_msg_id", client_msg_id);
+    SendText(token, ack.Dump());
+    if (!first || !logic_) return;
+
+    const std::string comet_id = cfg_.comet_id;
+    logic_->ReportRoomJoin(
+        user_id, room_id, comet_id, conn_id,
+        [this, token, user_id, room_id](int code) {
+            if (code == 0) return;
+            // 撤销本机乐观进房；多个连接共享用户级状态，整用户退出该房间。
+            if (registry_) registry_->LeaveRoom(user_id, room_id);
+            JsonObj err;
+            err.Str("type", "error")
+                .Str("client_msg_id", "")
+                .Str("message",
+                     (code == 403 || code == 409 || code == 503)
+                         ? "not a room subscriber"
+                         : "room join failed")
+                .Str("op", "chatroom_join");
+            SendText(token, err.Dump());
+        });
+}
+
+void WsServer::HandleChatroomLeave(ConnToken token, int64_t user_id,
+                                   const std::string& conn_id, int64_t room_id) {
+    if (room_id <= 0) {
+        SendText(token, MakeWsErrorFrame("", "room_id must be positive", 400));
+        return;
+    }
+    bool removed = false;
+    if (registry_) removed = registry_->LeaveRoom(user_id, room_id);
+    SendText(token, JsonObj()
+                        .Str("type", "ack")
+                        .Str("op", "chatroom_leave")
+                        .Dump());
+    if (removed && logic_) {
+        logic_->ReportRoomLeave(user_id, room_id, cfg_.comet_id, conn_id,
+                                [](int) {});
+    }
+}
+
 // 在所属 loop 上执行：只解析、start RPC，然后立刻返回。
 void WsServer::HandleText(ConnToken token, int64_t user_id,
                           const std::string& conn_id, const std::string& payload) {
@@ -352,10 +425,36 @@ void WsServer::HandleText(ConnToken token, int64_t user_id,
         meta.type == "hide" || meta.type == "message_delete" ||
         meta.type == "delete_message";
     const bool is_typing = meta.type == "typing";
-    if (!is_chat && !is_group && !is_recall && !is_delete && !is_typing) {
+    const bool is_chatroom_join = meta.type == "chatroom_join";
+    const bool is_chatroom_leave = meta.type == "chatroom_leave";
+    const bool is_chatroom =
+        meta.type == "chatroom" || meta.type == "chatroom_msg";
+    if (!is_chat && !is_group && !is_recall && !is_delete && !is_typing &&
+        !is_chatroom_join && !is_chatroom_leave && !is_chatroom) {
         SendText(token,
                  MakeWsErrorFrame(meta.client_msg_id, "unsupported type"));
         return;
+    }
+    if (is_chatroom_join) {
+        HandleChatroomJoin(token, user_id, conn_id, meta.room_id,
+                           meta.client_msg_id);
+        return;
+    }
+    if (is_chatroom_leave) {
+        HandleChatroomLeave(token, user_id, conn_id, meta.room_id);
+        return;
+    }
+    if (is_chatroom) {
+        if (meta.room_id <= 0) {
+            SendText(token, MakeWsErrorFrame(meta.client_msg_id,
+                                             "room_id must be positive", 400));
+            return;
+        }
+        // WS 发言闸门：未本机 chatroom_join 直接拒绝，不打 Logic RPC。
+        if (!registry_ || !registry_->UserInRoom(meta.room_id, user_id)) {
+            SendText(token, MakeWsErrorFrame(meta.client_msg_id, "not in room"));
+            return;
+        }
     }
     if (is_group) {
         if (meta.group_id <= 0 && !meta.session_id.starts_with("group:")) {
@@ -407,6 +506,11 @@ void WsServer::HandleText(ConnToken token, int64_t user_id,
     } else if (is_typing) {
         req.set_kind(UPSTREAM_TYPING);
         req.set_session_id(meta.session_id);
+    } else if (is_chatroom) {
+        req.set_scene(SCENE_CHATROOM);
+        req.set_room_id(meta.room_id);
+        req.set_session_id("room:" + std::to_string(meta.room_id));
+        req.set_to_user_id(0);
     } else if (is_group) {
         req.set_scene(SCENE_GROUP);
         req.set_to_user_id(0);
@@ -416,9 +520,12 @@ void WsServer::HandleText(ConnToken token, int64_t user_id,
 
     // 回调在 workflow 线程：只拿 token，经 SendText → defer 回所属 loop 再写。
     const std::string client_msg_id = meta.client_msg_id;
+    const bool is_room_msg = is_chatroom;
+    const int64_t room_id = meta.room_id;
+    const std::string conn_id_copy = conn_id;
     const bool started = logic_->SendUpstream(
-        req, [this, token, client_msg_id, is_typing](bool ok,
-                                                     UpstreamMessageReply rep) {
+        req, [this, token, client_msg_id, is_typing, is_room_msg, room_id,
+              conn_id_copy](bool ok, UpstreamMessageReply rep) {
             if (!ok) {
                 const int code = rep.error().code();
                 std::string msg = rep.error().message();
@@ -433,6 +540,11 @@ void WsServer::HandleText(ConnToken token, int64_t user_id,
             // typing 是易失事件：成功不回 ACK，避免给旧客户端/发送端增加无用帧。
             if (is_typing) return;
             SendText(token, MakeWsAckFrame(client_msg_id, rep.message().msg_id()));
+            // 来源 Comet 在 RPC 成功后本机扇出（含发送方连接）；其余 Comet 由 Job 扩散。
+            if (is_room_msg) {
+                PushToRoom(room_id, rep.message(), cfg_.comet_id,
+                           conn_id_copy);
+            }
         });
     if (!started && (!is_typing || !client_msg_id.empty())) {
         SendText(token, MakeWsErrorFrame(client_msg_id, "send failed", 500));

@@ -144,6 +144,7 @@ class Ws:
         header, _, rest = buf.partition(b"\r\n\r\n")
         self.status = header.split(b"\r\n", 1)[0].decode(errors="replace")
         self.buf = rest
+        self.pending: list[tuple[int, bytes]] = []
         self.s.settimeout(2.5)
 
     def send_text(self, obj: dict) -> None:
@@ -155,8 +156,11 @@ class Ws:
         end = time.time() + timeout
         msgs: list[Any] = []
         while time.time() < end:
-            frames, self.buf = decode_frames(self.buf)
-            for op, payload in frames:
+            if not self.pending:
+                frames, self.buf = decode_frames(self.buf)
+                self.pending = list(frames)
+            while self.pending:
+                op, payload = self.pending.pop(0)
                 if op == 8:
                     code = struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else 0
                     reason = payload[2:].decode(errors="replace")

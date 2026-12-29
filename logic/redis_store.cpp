@@ -9,6 +9,7 @@
 #include <mutex>
 #include <sstream>
 #include <strings.h>
+#include <type_traits>
 #include <utility>
 
 #include "logging.h"
@@ -21,6 +22,29 @@
 #include "workflow/Workflow.h"
 
 namespace zvcast {
+
+// ==================== ScriptSha ====================
+
+ScriptSha::Snapshot ScriptSha::Get() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return snap_;
+}
+
+void ScriptSha::Set(std::string sha) {
+    // 构造全新 const 快照整体替换；旧快照由持有者保活。
+    Snapshot next = std::make_shared<const std::string>(std::move(sha));
+    std::lock_guard<std::mutex> lock(mu_);
+    snap_ = std::move(next);
+}
+
+void ScriptSha::ClearIf(const Snapshot& used) {
+    if (!used) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    // 按指针相等比较：只清理自己刚触发 NOSCRIPT 的旧快照，
+    // 不误清其它线程刚加载成功的新快照。
+    if (snap_.get() == used.get()) snap_.reset();
+}
+
 namespace {
 
 std::string PercentEncode(const std::string& s) {
@@ -263,6 +287,12 @@ std::string RecallUserKey(int64_t uid) {
 }
 std::string IdempKey(int64_t uid, const std::string& client_msg_id) {
     return "idemp:{" + std::to_string(uid) + "}:" + client_msg_id;
+}
+std::string RoomOnlineKey(int64_t room_id) {
+    return "room:{" + std::to_string(room_id) + "}:online";
+}
+std::string RoomNodesKey(int64_t room_id) {
+    return "room:{" + std::to_string(room_id) + "}:nodes";
 }
 
 // 消息幂等 Claim：KEYS[1]=idemp:{uid}:{cid}
@@ -513,6 +543,66 @@ redis.call('ZADD', special, ARGV[2], ARGV[2])
 return 1
 )lua";
 
+// 聊天室进房：KEYS[1]=room:{rid}:online, KEYS[2]=room:{rid}:nodes
+// ARGV[1]=member(comet|uid), ARGV[2]=comet_id
+// 原子 SADD 在线成员与房间节点，返回在线人数。
+constexpr const char* kRoomJoinScript = R"lua(
+local online = KEYS[1]
+local nodes = KEYS[2]
+redis.call('SADD', online, ARGV[1])
+redis.call('SADD', nodes, ARGV[2])
+return redis.call('SCARD', online)
+)lua";
+
+// 聊天室离房：KEYS[1]=room:{rid}:online, KEYS[2]=room:{rid}:nodes
+// ARGV[1]=member(comet|uid), ARGV[2]=comet_id| 前缀, ARGV[3]=comet_id
+// SREM 后若该 Comet 在房间已无在线用户，则 SREM nodes 中的该 Comet。
+constexpr const char* kRoomLeaveScript = R"lua(
+local online = KEYS[1]
+local nodes = KEYS[2]
+local member = ARGV[1]
+local prefix = ARGV[2]
+local comet = ARGV[3]
+redis.call('SREM', online, member)
+local left = redis.call('SMEMBERS', online)
+local has = false
+for i = 1, #left do
+  if string.sub(left[i], 1, #prefix) == prefix then
+    has = true
+    break
+  end
+end
+if not has then
+  redis.call('SREM', nodes, comet)
+end
+return redis.call('SCARD', online)
+)lua";
+
+constexpr const char* const kScriptSources[] = {
+    kRouteAddScript,        // RouteAdd
+    kRouteRemoveScript,     // RouteRemove
+    kSeqTryNextScript,      // SeqTryNext
+    kSeqApplyLeaseScript,   // SeqApplyLease
+    kSeqResetScript,        // SeqReset
+    kRecentAddScript,       // RecentAdd
+    kRecentAckTrimScript,   // RecentAckTrim
+    kReadSeqSetScript,      // ReadSeqSet
+    kIdempClaimScript,      // IdempClaim
+    kIdempPrepareScript,    // IdempPrepare
+    kIdempCompleteScript,   // IdempComplete
+    kIdempAbortScript,      // IdempAbort
+    kHotAddScript,          // HotAdd
+    kHotUserTouchScript,    // HotUserTouch
+    kHotRecallScript,       // HotRecall
+    kRateLimitScript,       // RateLimit
+    kLoginFailureScript,    // LoginFailure
+    kRecordRecallScript,    // RecordRecall
+    kRoomJoinScript,        // RoomJoin
+    kRoomLeaveScript,       // RoomLeave
+};
+static_assert(sizeof(kScriptSources) / sizeof(kScriptSources[0]) == 20,
+              "LuaScript enum and kScriptSources must stay in sync");
+
 struct HotRecord {
     int64_t seq{0};
     std::string json;
@@ -643,45 +733,23 @@ bool SyncRedisCommand(const std::string& url, const std::string& cmd,
     return true;
 }
 
-std::vector<const char*> AllLuaScripts() {
-    return {kRouteAddScript,
-            kRouteRemoveScript,
-            kSeqTryNextScript,
-            kSeqApplyLeaseScript,
-            kSeqResetScript,
-            kRecentAddScript,
-            kRecentAckTrimScript,
-            kReadSeqSetScript,
-            kIdempClaimScript,
-            kIdempPrepareScript,
-            kIdempCompleteScript,
-            kIdempAbortScript,
-            kHotAddScript,
-            kHotUserTouchScript,
-            kHotRecallScript,
-            kRateLimitScript,
-            kLoginFailureScript,
-            kRecordRecallScript};
-}
-
-std::string KeyForExecCommand(const std::string& name,
-                              const std::vector<std::string>& params) {
-    if (params.empty()) return {};
-    if (strcasecmp(name.c_str(), "EVAL") == 0 ||
-        strcasecmp(name.c_str(), "EVALSHA") == 0) {
-        if (params.size() < 3) return {};
+std::string KeyForExecCommand(const RedisArgv& argv) {
+    if (argv.params.empty()) return {};
+    if (strcasecmp(argv.cmd.c_str(), "EVAL") == 0 ||
+        strcasecmp(argv.cmd.c_str(), "EVALSHA") == 0) {
+        if (argv.params.size() < 3) return {};
         int numkeys = 0;
         try {
             size_t idx = 0;
-            numkeys = std::stoi(params[1], &idx);
-            if (idx != params[1].size()) return {};
+            numkeys = std::stoi(argv.params[1], &idx);
+            if (idx != argv.params[1].size()) return {};
         } catch (...) {
             return {};
         }
         if (numkeys <= 0) return {};
-        return params[2];
+        return argv.params[2];
     }
-    return params[0];
+    return argv.params[0];
 }
 
 // 解析 Redis Cluster 重定向错误："MOVED <slot> <host:port>" / "ASK ..."
@@ -836,18 +904,24 @@ bool RedisStore::Init(const Options& opt) {
             std::shared_lock<std::shared_mutex> lock(slot_mu_);
             masters = master_urls_;
         }
+        // 启动期把全部 Lua 脚本预加载到每个主节点并记录 SHA 快照。
         for (const auto& master : masters) {
-            for (const char* script : AllLuaScripts()) {
-                if (!SyncRedisCommand(master, "SCRIPT", {"LOAD", script},
-                                      timeout_ms_, nullptr)) {
-                    LOG_ERROR("Redis Cluster SCRIPT LOAD failed master={}",
-                              master);
+            for (size_t i = 0; i < kLuaScriptCount; ++i) {
+                protocol::RedisValue loaded;
+                if (!SyncRedisCommand(
+                        master, "SCRIPT",
+                        {"LOAD", ScriptSource(static_cast<LuaScript>(i))},
+                        timeout_ms_, &loaded) ||
+                    !loaded.is_string() || loaded.string_value().empty()) {
+                    LOG_ERROR("Redis Cluster SCRIPT LOAD failed master={} script={}",
+                              master, i);
                     return false;
                 }
+                script_shas_[i].Set(loaded.string_value());
             }
         }
-        LOG_INFO("RedisStore cluster ready seeds={} masters={}",
-                 seed_urls_.size(), masters.size());
+        LOG_INFO("RedisStore cluster ready seeds={} masters={} scripts={}",
+                 seed_urls_.size(), masters.size(), kLuaScriptCount);
         return true;
     }
 
@@ -859,94 +933,148 @@ bool RedisStore::Init(const Options& opt) {
         url_.clear();
         return false;
     }
-    LOG_INFO("RedisStore ready at {}:{}", opt.host, opt.port);
+    // 启动期预加载全部 Lua 脚本并记录 SHA 快照（此后热路径走 EVALSHA）。
+    for (size_t i = 0; i < kLuaScriptCount; ++i) {
+        protocol::RedisValue loaded;
+        if (!SyncRedisCommand(
+                url_, "SCRIPT",
+                {"LOAD", ScriptSource(static_cast<LuaScript>(i))},
+                timeout_ms_, &loaded) ||
+            !loaded.is_string() || loaded.string_value().empty()) {
+            LOG_ERROR("Redis SCRIPT LOAD failed script={}", i);
+            url_.clear();
+            return false;
+        }
+        script_shas_[i].Set(loaded.string_value());
+    }
+    LOG_INFO("RedisStore ready at {}:{} scripts={}", opt.host, opt.port,
+             kLuaScriptCount);
     return true;
 }
 
-// 一次 WFRedisTask 的 awaiter：await_suspend 里建任务、挂到调用方 series，
-// 任务回调里 resume。回调只捕获 this。不可移动：回调里存的是 this。
-// （GCC 11 对「协程里 co_await 一个捕获协程局部变量的泛型 lambda」会 ICE，
-// 所以这里不用 co::Await，手写 awaiter。）
-struct RedisTaskAwaiter {
-    const std::string& url;
-    const std::string& cmd;
-    const std::vector<std::string>& params;
-    int timeout_ms;
-    SeriesWork* series;
-    bool asking{false};
+// ==================== 连接槽 / TaskAwaiter / Exec / EvalSha ====================
 
-    bool pushed{false};  // false = 没挂上 series，回调不会来
-    int state{WFT_STATE_UNDEFINED};
-    int error{0};
-    protocol::RedisValue value;  // 回调里拷出；回调返回后任务即被删除
-    std::coroutine_handle<> handle;
-    std::atomic<bool> arrived{false};  // 回调与 await_suspend 谁后到谁 resume
+RedisStore::RedisConnSlot::RedisConnSlot(RedisStore* s) : store(s) {
+    if (store) acquired = store->AcquireRedisConn();
+}
 
-    RedisTaskAwaiter(const std::string& u, const std::string& c,
-                     const std::vector<std::string>& p, int t, SeriesWork* s,
-                     bool a = false)
-        : url(u), cmd(c), params(p), timeout_ms(t), series(s), asking(a) {}
-    RedisTaskAwaiter(const RedisTaskAwaiter&) = delete;
-    RedisTaskAwaiter& operator=(const RedisTaskAwaiter&) = delete;
+RedisStore::RedisConnSlot::~RedisConnSlot() {
+    if (store && acquired) store->ReleaseRedisConn();
+}
 
-    bool await_ready() const noexcept { return false; }
-    bool await_suspend(std::coroutine_handle<> h) {
-        handle = h;
-        auto* task = WFTaskFactory::create_redis_task(url, 1, [this](WFRedisTask* t) {
-            state = t->get_state();
-            error = t->get_error();
-            if (state == WFT_STATE_SUCCESS) t->get_resp()->get_result(value);
-            if (arrived.exchange(true, std::memory_order_acq_rel)) handle.resume();
-        });
-        task->get_req()->set_request(cmd, params);
-        if (asking) task->get_req()->set_asking(true);
-        task->set_receive_timeout(timeout_ms);
-        task->set_send_timeout(timeout_ms);
-        if (!series_push(series, task)) return false;  // 不挂起，按失败继续
-        pushed = true;
-        return !arrived.exchange(true, std::memory_order_acq_rel);
+bool RedisStore::AcquireRedisConn() {
+    // 与 workflow endpoint max_connections（4096）对齐的并发连接配额。
+    static constexpr int64_t kMaxRedisConnections = 4096;
+    const int64_t now =
+        active_redis_conns_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (now > kMaxRedisConnections) {
+        active_redis_conns_.fetch_sub(1, std::memory_order_acq_rel);
+        LOG_ERROR("Redis connection quota exhausted active={}",
+                  now - 1);
+        return false;
     }
-    void await_resume() const noexcept {}
-};
+    return true;
+}
 
-// 一条命令。series 为空时任务被 dismiss、回调不会来，按失败返回。
-co::Task<RedisStore::CmdResult> RedisStore::Exec(SeriesWork* cur, const Cmd* cmd) {
+void RedisStore::ReleaseRedisConn() {
+    active_redis_conns_.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+const char* RedisStore::ScriptSource(LuaScript id) {
+    const size_t idx = static_cast<size_t>(id);
+    if (idx >= kLuaScriptCount) return "";
+    return kScriptSources[idx];
+}
+
+// 一次 WFRedisTask 的原生 awaiter：作为协程帧局部变量存活。
+// 回调只捕获 [this]（8 字节可平凡拷贝，std::function 内联零分配）；
+// 同步失败（series / url / 建任务失败）直接返回 false 不挂起；
+// 异步回调用 arrived 原子与 await_suspend 会合，保证只 resume 一次。
+bool RedisStore::TaskAwaiter::await_suspend(std::coroutine_handle<> h) {
+    if (!series || url.empty()) {
+        state = WFT_STATE_SYS_ERROR;
+        pushed = false;
+        return false;
+    }
+    handle = h;
+    auto done = [this](WFRedisTask* t) {
+        state = t ? t->get_state() : WFT_STATE_SYS_ERROR;
+        error = t ? t->get_error() : 0;
+        if (state == WFT_STATE_SUCCESS && t && t->get_resp()) {
+            t->get_resp()->get_result(value);
+        }
+        if (arrived.exchange(true, std::memory_order_acq_rel)) {
+            handle.resume();
+        }
+    };
+    static_assert(std::is_trivially_copyable_v<decltype(done)>,
+                  "Redis callback must be trivially copyable for inline storage");
+    static_assert(sizeof(done) == sizeof(void*),
+                  "Redis callback captures only this (8 bytes)");
+
+    auto* task = WFTaskFactory::create_redis_task(url, 1, done);
+    if (!task) {
+        state = WFT_STATE_SYS_ERROR;
+        pushed = false;
+        return false;
+    }
+    task->get_req()->set_request(argv.cmd, argv.params);
+    if (asking) task->get_req()->set_asking(true);
+    task->set_receive_timeout(timeout_ms);
+    task->set_send_timeout(timeout_ms);
+    if (!series_push(series, task)) {
+        // 空 series / push 失败：任务被 dismiss，回调不会来，按同步失败继续。
+        state = WFT_STATE_SYS_ERROR;
+        pushed = false;
+        return false;
+    }
+    pushed = true;
+    return !arrived.exchange(true, std::memory_order_acq_rel);
+}
+
+// 单条命令 / Cluster 重定向循环。RAII RedisConnSlot 在任意 co_return 分支
+// 析构时确定性归还配额。allow_error=true 时不把 Redis error 当 ERROR 日志，
+// 供 EvalSha 检查 NOSCRIPT。
+co::Task<RedisStore::CmdResult> RedisStore::Exec(SeriesWork* cur,
+                                                 const RedisArgv* argv,
+                                                 bool allow_error) {
+    if (!cur || !argv || argv->cmd.empty()) co_return CmdResult{};
+    RedisConnSlot conn_slot(this);
+    if (!conn_slot.ok()) co_return CmdResult{};
+
     if (!cluster_mode_) {
-        if (url_.empty() || !cur) co_return CmdResult{};
-        RedisTaskAwaiter task(url_, cmd->name, cmd->params, timeout_ms_, cur,
-                              false);
+        if (url_.empty()) co_return CmdResult{};
+        TaskAwaiter task(url_, *argv, timeout_ms_, cur, false);
         co_await task;
         if (!task.pushed) co_return CmdResult{};
         if (task.state != WFT_STATE_SUCCESS) {
-            LOG_ERROR("Redis task failed cmd={} state={} error={}", cmd->name,
+            LOG_ERROR("Redis task failed cmd={} state={} error={}", argv->cmd,
                       task.state, task.error);
             co_return CmdResult{};
         }
         CmdResult r;
         r.ok = !task.value.is_error();
-        if (!r.ok) {
-            LOG_ERROR("Redis error cmd={}: {}", cmd->name,
+        if (!r.ok && !allow_error) {
+            LOG_ERROR("Redis error cmd={}: {}", argv->cmd,
                       task.value.string_value());
         }
         r.reply = RedisReply(std::move(task.value));
         co_return r;
     }
 
-    if (!cur) co_return CmdResult{};
-    const std::string key = KeyForExecCommand(cmd->name, cmd->params);
+    const std::string key = KeyForExecCommand(*argv);
     std::string url = NodeUrlForKey(key);
     if (url.empty()) co_return CmdResult{};
     bool asking = false;
-    constexpr int kMaxRedirectAttempts = 8;
+    constexpr int kMaxRedirectHops = 3;
 
-    for (int attempt = 0; attempt < kMaxRedirectAttempts; ++attempt) {
-        RedisTaskAwaiter task(url, cmd->name, cmd->params, timeout_ms_, cur,
-                              asking);
+    for (int hop = 0;; ++hop) {
+        TaskAwaiter task(url, *argv, timeout_ms_, cur, asking);
         co_await task;
         if (!task.pushed) co_return CmdResult{};
         if (task.state != WFT_STATE_SUCCESS) {
             LOG_ERROR("Redis cluster task failed cmd={} url={} state={} error={}",
-                      cmd->name, url, task.state, task.error);
+                      argv->cmd, url, task.state, task.error);
             co_return CmdResult{};
         }
         if (!task.value.is_error()) {
@@ -958,24 +1086,28 @@ co::Task<RedisStore::CmdResult> RedisStore::Exec(SeriesWork* cur, const Cmd* cmd
 
         const std::string err = task.value.string_value();
         bool redirect_ask = false;
-        int slot = -1;
+        int slot_idx = -1;
         std::string hostport;
-        if (ParseRedirectError(err, &redirect_ask, &slot, &hostport)) {
+        if (ParseRedirectError(err, &redirect_ask, &slot_idx, &hostport)) {
+            if (hop >= kMaxRedirectHops) {
+                LOG_ERROR(
+                    "Redis cluster redirect limit exceeded ({}) cmd={} url={}",
+                    kMaxRedirectHops, argv->cmd, url);
+                co_return CmdResult{};
+            }
             std::string host;
             int port = 0;
             if (ParseHostPort(hostport, &host, &port)) {
                 const std::string target =
                     MakeRedisUrl(host, port, redis_password_, 0);
                 if (!redirect_ask) {
-                    // MOVED：刷新该槽位到目标主节点，再重发一次。
-                    {
-                        std::unique_lock<std::shared_mutex> lock(slot_mu_);
-                        if (slot >= 0 && slot < kRedisClusterSlots) {
-                            if (slot_urls_.size() < kRedisClusterSlots) {
-                                slot_urls_.resize(kRedisClusterSlots);
-                            }
-                            slot_urls_[slot] = target;
+                    // MOVED：刷新该槽位到目标主节点，再重发。
+                    std::unique_lock<std::shared_mutex> lock(slot_mu_);
+                    if (slot_idx >= 0 && slot_idx < kRedisClusterSlots) {
+                        if (slot_urls_.size() < kRedisClusterSlots) {
+                            slot_urls_.resize(kRedisClusterSlots);
                         }
+                        slot_urls_[slot_idx] = target;
                     }
                     asking = false;
                 } else {
@@ -987,29 +1119,156 @@ co::Task<RedisStore::CmdResult> RedisStore::Exec(SeriesWork* cur, const Cmd* cmd
             }
         }
 
-        LOG_ERROR("Redis error cmd={} url={}: {}", cmd->name, url, err);
+        if (!allow_error) {
+            LOG_ERROR("Redis error cmd={} url={}: {}", argv->cmd, url, err);
+        }
         CmdResult r;
         r.ok = false;
         r.reply = RedisReply(std::move(task.value));
         co_return r;
     }
-    LOG_ERROR("Redis cluster command exceeded redirect limit cmd={}",
-              cmd->name);
+}
+
+co::Task<RedisStore::CmdResult> RedisStore::ExecAt(
+    SeriesWork* cur, const std::string& url, const RedisArgv* argv,
+    bool allow_error) {
+    if (!cur || !argv || argv->cmd.empty() || url.empty()) {
+        co_return CmdResult{};
+    }
+    RedisConnSlot conn_slot(this);
+    if (!conn_slot.ok()) co_return CmdResult{};
+    TaskAwaiter task(url, *argv, timeout_ms_, cur, false);
+    co_await task;
+    if (!task.pushed) co_return CmdResult{};
+    if (task.state != WFT_STATE_SUCCESS) {
+        LOG_ERROR("Redis task failed cmd={} url={} state={} error={}",
+                  argv->cmd, url, task.state, task.error);
+        co_return CmdResult{};
+    }
+    CmdResult r;
+    r.ok = !task.value.is_error();
+    if (!r.ok && !allow_error) {
+        LOG_ERROR("Redis error cmd={} url={}: {}", argv->cmd, url,
+                  task.value.string_value());
+    }
+    r.reply = RedisReply(std::move(task.value));
+    co_return r;
+}
+
+co::Task<std::string> RedisStore::ReloadScript(SeriesWork* cur,
+                                               const char* source) {
+    if (!source || !*source) co_return std::string();
+    RedisArgv load = RedisArgv::Make("SCRIPT", "LOAD", source);
+    if (!cluster_mode_) {
+        const CmdResult r = co_await ExecAt(cur, url_, &load, false);
+        if (!r.ok || !r.reply.is_string()) co_return std::string();
+        co_return r.reply.data().s;
+    }
+    std::vector<std::string> masters;
+    {
+        std::shared_lock<std::shared_mutex> lock(slot_mu_);
+        masters = master_urls_;
+    }
+    if (masters.empty() && !seed_urls_.empty()) {
+        masters.push_back(seed_urls_.front());
+    }
+    std::string sha;
+    for (const auto& master : masters) {
+        const CmdResult r = co_await ExecAt(cur, master, &load, false);
+        if (!r.ok || !r.reply.is_string()) {
+            LOG_ERROR("Redis SCRIPT LOAD failed master={}", master);
+            co_return std::string();
+        }
+        const std::string got = r.reply.data().s;
+        if (got.empty()) {
+            LOG_ERROR("Redis SCRIPT LOAD returned empty sha master={}", master);
+            co_return std::string();
+        }
+        if (sha.empty()) {
+            sha = got;
+        } else if (sha != got) {
+            LOG_ERROR(
+                "Redis SCRIPT LOAD sha mismatch master={} expected={} got={}",
+                master, sha, got);
+            co_return std::string();
+        }
+    }
+    co_return sha;
+}
+
+co::Task<RedisStore::CmdResult> RedisStore::EvalSha(SeriesWork* cur,
+                                                    LuaScript id,
+                                                    RedisArgv eval) {
+    const size_t sid = static_cast<size_t>(id);
+    if (!cur || sid >= kLuaScriptCount || eval.params.empty()) {
+        co_return CmdResult{};
+    }
+    const char* source = ScriptSource(id);
+    ScriptSha& script = script_shas_[sid];
+
+    ScriptSha::Snapshot used = script.Get();
+    if (!used || used->empty()) {
+        std::string loaded = co_await ReloadScript(cur, source);
+        if (loaded.empty()) {
+            LOG_ERROR("Redis initial SCRIPT LOAD failed script={}", sid);
+            co_return CmdResult{};
+        }
+        script.Set(loaded);
+        used = script.Get();
+        if (!used) co_return CmdResult{};
+    }
+
+    eval.cmd = "EVALSHA";
+    eval.params[0] = *used;
+
+    constexpr int kMaxNoscriptRetries = 5;
+    for (int attempt = 0; attempt <= kMaxNoscriptRetries; ++attempt) {
+        CmdResult r = co_await Exec(cur, &eval, true);
+        if (r.ok) co_return r;
+        if (!r.reply.is_error()) co_return r;  // 传输/超时/重定向失败
+        const std::string err = r.reply.error_message();
+        if (err.find("NOSCRIPT") == std::string::npos) {
+            LOG_ERROR("Redis EVALSHA error script={}: {}", sid, err);
+            co_return r;
+        }
+        if (attempt == kMaxNoscriptRetries) {
+            LOG_ERROR("Redis EVALSHA NOSCRIPT retries exhausted script={}",
+                      sid);
+            co_return r;
+        }
+        // 只清理自己这次用过的旧快照；若别的线程已加载新快照，直接复用。
+        script.ClearIf(used);
+        ScriptSha::Snapshot fresh = script.Get();
+        std::string next_sha;
+        if (fresh && fresh.get() != used.get() && !fresh->empty()) {
+            next_sha = *fresh;
+            used = std::move(fresh);
+        } else {
+            next_sha = co_await ReloadScript(cur, source);
+            if (next_sha.empty()) {
+                LOG_ERROR("Redis EVALSHA reload failed script={}", sid);
+                co_return r;
+            }
+            script.Set(next_sha);
+            used = script.Get();
+            if (!used) co_return r;
+            next_sha = *used;
+        }
+        // 原地替换 params[0]（SHA 长度固定 40，复用 string 容量）。
+        eval.params[0] = std::move(next_sha);
+    }
     co_return CmdResult{};
 }
 
 co::Task<bool> RedisStore::SetToken(SeriesWork* cur, std::string token,
                                     int64_t user_id, int ttl_seconds) {
-    const Cmd cmd{"SETEX",
-                  {TokenKey(token), std::to_string(ttl_seconds), std::to_string(user_id)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "SETEX", TokenKey(token), std::to_string(ttl_seconds), std::to_string(user_id));
     co_return r.ok;
 }
 
 co::Task<int64_t> RedisStore::GetUserIdByToken(SeriesWork* cur, std::string token) {
     if (token.empty()) co_return 0;
-    const Cmd cmd{"GET", {TokenKey(token)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "GET", TokenKey(token));
     if (!r.ok || r.reply.is_nil()) co_return 0;
     const int64_t uid = ReplyInt(r.reply);
     co_return uid > 0 ? uid : 0;
@@ -1018,28 +1277,23 @@ co::Task<int64_t> RedisStore::GetUserIdByToken(SeriesWork* cur, std::string toke
 co::Task<bool> RedisStore::AddRoute(SeriesWork* cur, int64_t user_id,
                                     std::string conn_id, std::string comet_id) {
     if (user_id <= 0 || conn_id.empty() || comet_id.empty()) co_return false;
-    const Cmd cmd{"EVAL",
-                  {kRouteAddScript, "2", RouteKey(user_id),
+    const CmdResult r = co_await PushEvalSha(cur, LuaScript::RouteAdd, "2", RouteKey(user_id),
                    RouteCometKey(user_id), std::move(conn_id),
-                   std::move(comet_id)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+                   std::move(comet_id));
     co_return r.ok;
 }
 
 co::Task<bool> RedisStore::RemoveRoute(SeriesWork* cur, int64_t user_id,
                                        std::string conn_id) {
     if (user_id <= 0 || conn_id.empty()) co_return false;
-    const Cmd cmd{"EVAL",
-                  {kRouteRemoveScript, "2", RouteKey(user_id),
-                   RouteCometKey(user_id), std::move(conn_id)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushEvalSha(cur, LuaScript::RouteRemove, "2", RouteKey(user_id),
+                   RouteCometKey(user_id), std::move(conn_id));
     co_return r.ok;
 }
 
 co::Task<std::optional<std::vector<std::string>>> RedisStore::GetUserRoutes(
     SeriesWork* cur, int64_t user_id) {
-    const Cmd cmd{"HVALS", {RouteKey(user_id)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "HVALS", RouteKey(user_id));
     if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
     std::vector<std::string> comets;
     comets.reserve(r.reply.size());
@@ -1066,8 +1320,7 @@ RedisStore::GetUserRoutesBatch(SeriesWork* cur, std::vector<int64_t> user_ids) {
     // Cluster 下不同用户的 key 可能在不同 slot，MGET 会 CROSSSLOT：
     // 拆成逐用户 GET 串行执行。
     for (int64_t uid : user_ids) {
-        const Cmd cmd{"GET", {RouteCometKey(uid)}};
-        const CmdResult r = co_await Exec(cur, &cmd);
+        const CmdResult r = co_await PushCommand(cur, "GET", RouteCometKey(uid));
         if (!r.ok) co_return std::nullopt;
         std::vector<std::string> comets;
         if (r.reply.is_string()) {
@@ -1090,8 +1343,7 @@ RedisStore::GetUserRoutesBatch(SeriesWork* cur, std::vector<int64_t> user_ids) {
 co::Task<int64_t> RedisStore::GetSessionSeq(SeriesWork* cur,
                                             std::string session_id) {
     if (session_id.empty()) co_return 0;
-    const Cmd cmd{"GET", {SeqKey(session_id)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "GET", SeqKey(session_id));
     if (!r.ok || r.reply.is_nil()) co_return 0;
     co_return ReplyInt(r.reply);
 }
@@ -1099,8 +1351,7 @@ co::Task<int64_t> RedisStore::GetSessionSeq(SeriesWork* cur,
 co::Task<std::optional<int64_t>> RedisStore::PeekSessionIssuedSeq(
     SeriesWork* cur, std::string session_id) {
     if (session_id.empty()) co_return int64_t{0};
-    const Cmd cmd{"GET", {SeqKey(session_id)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "GET", SeqKey(session_id));
     if (!r.ok) co_return std::nullopt;
     if (r.reply.is_nil()) co_return int64_t{0};
     const int64_t seq = ReplyInt(r.reply);
@@ -1109,8 +1360,7 @@ co::Task<std::optional<int64_t>> RedisStore::PeekSessionIssuedSeq(
 
 co::Task<int64_t> RedisStore::IncrSessionSeq(SeriesWork* cur,
                                              std::string session_id) {
-    const Cmd cmd{"INCR", {SeqKey(session_id)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "INCR", SeqKey(session_id));
     if (!r.ok || !r.reply.is_integer()) co_return 0;
     co_return r.reply.integer();
 }
@@ -1119,10 +1369,8 @@ co::Task<RedisStore::SeqStepResult> RedisStore::TryNextSessionSeq(
     SeriesWork* cur, std::string session_id) {
     SeqStepResult out;
     if (session_id.empty()) co_return out;
-    const Cmd cmd{"EVAL",
-                  {kSeqTryNextScript, "2", SeqKey(session_id),
-                   SeqCeilKey(session_id)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushEvalSha(cur, LuaScript::SeqTryNext, "2", SeqKey(session_id),
+                   SeqCeilKey(session_id));
     if (!r.ok || !r.reply.is_array() || r.reply.size() < 2) co_return out;
     const int64_t code = r.reply[0].is_integer()
                              ? r.reply[0].integer()
@@ -1148,11 +1396,9 @@ co::Task<RedisStore::SeqApplyResult> RedisStore::ApplySessionLeaseAndNext(
         previous_high < 0) {
         co_return out;
     }
-    const Cmd cmd{"EVAL",
-                  {kSeqApplyLeaseScript, "2", SeqKey(session_id),
+    const CmdResult r = co_await PushEvalSha(cur, LuaScript::SeqApplyLease, "2", SeqKey(session_id),
                    SeqCeilKey(session_id), std::to_string(previous_high),
-                   std::to_string(new_high)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+                   std::to_string(new_high));
     if (!r.ok || !r.reply.is_array() || r.reply.size() < 2) co_return out;
     const int64_t code = r.reply[0].is_integer()
                              ? r.reply[0].integer()
@@ -1172,10 +1418,8 @@ co::Task<RedisStore::SeqApplyResult> RedisStore::ApplySessionLeaseAndNext(
 co::Task<bool> RedisStore::ResetSessionSeqState(SeriesWork* cur,
                                                  std::string session_id) {
     if (session_id.empty()) co_return false;
-    const Cmd cmd{"EVAL",
-                  {kSeqResetScript, "2", SeqKey(session_id),
-                   SeqCeilKey(session_id)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushEvalSha(cur, LuaScript::SeqReset, "2", SeqKey(session_id),
+                   SeqCeilKey(session_id));
     co_return r.ok;
 }
 
@@ -1184,10 +1428,8 @@ co::Task<bool> RedisStore::AddRecentMessage(SeriesWork* cur,
                                             int64_t msg_seq,
                                             std::string packed) {
     if (session_id.empty() || msg_seq <= 0 || packed.empty()) co_return false;
-    const Cmd cmd{"EVAL",
-                  {kRecentAddScript, "1", RecentKey(session_id),
-                   std::to_string(msg_seq), std::move(packed)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushEvalSha(cur, LuaScript::RecentAdd, "1", RecentKey(session_id),
+                   std::to_string(msg_seq), std::move(packed));
     if (!r.ok) {
         LOG_WARN("recent add failed session={} seq={}", session_id, msg_seq);
     }
@@ -1198,10 +1440,8 @@ co::Task<bool> RedisStore::RemoveRecentMessage(SeriesWork* cur,
                                                std::string session_id,
                                                int64_t msg_seq) {
     if (session_id.empty() || msg_seq <= 0) co_return false;
-    const Cmd cmd{"ZREMRANGEBYSCORE",
-                  {RecentKey(session_id), std::to_string(msg_seq),
-                   std::to_string(msg_seq)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "ZREMRANGEBYSCORE", RecentKey(session_id), std::to_string(msg_seq),
+                   std::to_string(msg_seq));
     co_return r.ok;
 }
 
@@ -1222,8 +1462,7 @@ RedisStore::ListRecentMessages(SeriesWork* cur, std::string session_id,
     params.push_back("LIMIT");
     params.push_back("0");
     params.push_back(std::to_string(limit));
-    const Cmd cmd{"ZREVRANGEBYSCORE", std::move(params)};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, RedisArgv("ZREVRANGEBYSCORE", std::move(params)));
     if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
     std::vector<std::string> out;
     out.reserve(r.reply.size());
@@ -1237,11 +1476,9 @@ co::Task<bool> RedisStore::AckPersistedRecent(SeriesWork* cur,
                                               std::string session_id,
                                               int64_t persisted_seq, int keep) {
     if (session_id.empty() || persisted_seq <= 0 || keep <= 0) co_return false;
-    const Cmd cmd{"EVAL",
-                  {kRecentAckTrimScript, "2", RecentKey(session_id),
+    const CmdResult r = co_await PushEvalSha(cur, LuaScript::RecentAckTrim, "2", RecentKey(session_id),
                    RecentAckedKey(session_id), std::to_string(persisted_seq),
-                   std::to_string(keep)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+                   std::to_string(keep));
     if (!r.ok || !r.reply.is_array() || r.reply.size() < 1) {
         LOG_WARN("recent ack trim failed session={} seq={}", session_id,
                  persisted_seq);
@@ -1258,11 +1495,9 @@ co::Task<bool> RedisStore::AddHotMessage(SeriesWork* cur, std::string session_id
     if (session_id.empty() || msg_seq <= 0) co_return false;
     // hotmsg:{sid} 与 hot:user:{uid} 的 hash tag 不同（sid vs uid），
     // 不能放进同一条 Lua：拆成串行步骤，各自单 key 原子。
-    const Cmd msg_cmd{"EVAL",
-                      {kHotAddScript, "1", HotKey(session_id),
+    const CmdResult mr = co_await PushEvalSha(cur, LuaScript::HotAdd, "1", HotKey(session_id),
                        std::to_string(msg_seq), std::move(message_json),
-                       std::to_string(hot_max_messages_)}};
-    const CmdResult mr = co_await Exec(cur, &msg_cmd);
+                       std::to_string(hot_max_messages_));
     bool ok = mr.ok;
     if (!ok) LOG_WARN("hot add failed session={} seq={}", session_id, msg_seq);
 
@@ -1272,11 +1507,9 @@ co::Task<bool> RedisStore::AddHotMessage(SeriesWork* cur, std::string session_id
     if (uid1 > 0) uids.push_back(uid1);
     if (uid2 > 0 && uid2 != uid1) uids.push_back(uid2);
     for (int64_t uid : uids) {
-        const Cmd touch_cmd{"EVAL",
-                            {kHotUserTouchScript, "1", HotUserKey(uid),
+        const CmdResult tr = co_await PushEvalSha(cur, LuaScript::HotUserTouch, "1", HotUserKey(uid),
                              std::to_string(now_ms), session_id,
-                             std::to_string(kHotMaxSessions)}};
-        const CmdResult tr = co_await Exec(cur, &touch_cmd);
+                             std::to_string(kHotMaxSessions));
         if (!tr.ok) {
             LOG_WARN("hot user index failed uid={} session={}", uid,
                      session_id);
@@ -1289,8 +1522,7 @@ co::Task<bool> RedisStore::AddHotMessage(SeriesWork* cur, std::string session_id
 co::Task<std::optional<std::vector<std::string>>> RedisStore::GetHotSessions(
     SeriesWork* cur, int64_t user_id) {
     if (user_id <= 0) co_return std::vector<std::string>{};
-    const Cmd cmd{"ZREVRANGE", {HotUserKey(user_id), "0", "-1"}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "ZREVRANGE", HotUserKey(user_id), "0", "-1");
     if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
     std::vector<std::string> sessions;
     sessions.reserve(r.reply.size());
@@ -1310,8 +1542,7 @@ RedisStore::GetHotBatch(SeriesWork* cur, std::vector<HotQuery> queries,
     // 不同会话的 hotmsg:{sid} 槽位不同：Cluster 下拆成逐 key GET。
     std::map<std::string, HotBatchEntry> out;
     for (const auto& q : queries) {
-        const Cmd cmd{"GET", {HotKey(q.session_id)}};
-        const CmdResult r = co_await Exec(cur, &cmd);
+        const CmdResult r = co_await PushCommand(cur, "GET", HotKey(q.session_id));
         if (!r.ok) co_return std::nullopt;
         HotBatchEntry entry;
         if (r.reply.is_string()) {
@@ -1336,8 +1567,7 @@ RedisStore::GetHotBatch(SeriesWork* cur, std::vector<HotQuery> queries,
 co::Task<std::optional<RedisStore::HotRange>> RedisStore::GetHotRangeDesc(
     SeriesWork* cur, std::string session_id, int64_t anchor_seq, int limit) {
     if (limit <= 0) limit = 1;
-    const Cmd cmd{"GET", {HotKey(session_id)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "GET", HotKey(session_id));
     if (!r.ok) co_return std::nullopt;
     HotRange out;
     if (!r.reply.is_string()) co_return out;
@@ -1355,8 +1585,7 @@ co::Task<std::optional<RedisStore::HotRange>> RedisStore::GetHotRangeDesc(
 
 co::Task<int64_t> RedisStore::GetHotLatest(SeriesWork* cur,
                                            std::string session_id) {
-    const Cmd cmd{"GET", {HotKey(session_id)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "GET", HotKey(session_id));
     if (!r.ok || !r.reply.is_string()) co_return 0;
     const std::vector<HotRecord> records = ParseHotRecords(r.reply.data().s);
     co_return records.empty() ? 0 : records.back().seq;
@@ -1365,8 +1594,7 @@ co::Task<int64_t> RedisStore::GetHotLatest(SeriesWork* cur,
 co::Task<std::optional<RedisStore::SyncCache>> RedisStore::GetSyncCache(
     SeriesWork* cur, int64_t user_id) {
     if (user_id <= 0) co_return SyncCache{};
-    const Cmd cmd{"HGETALL", {ReadCacheKey(user_id)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "HGETALL", ReadCacheKey(user_id));
     if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
     SyncCache out;
     for (size_t i = 0; i + 1 < r.reply.size(); i += 2) {
@@ -1447,8 +1675,7 @@ co::Task<bool> RedisStore::SaveReadCache(
     }
     params.push_back("_loaded");
     params.push_back("1");
-    const Cmd cmd{"HSET", std::move(params)};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, RedisArgv("HSET", std::move(params)));
     co_return r.ok;
 }
 
@@ -1456,18 +1683,15 @@ co::Task<bool> RedisStore::SetReadCache(SeriesWork* cur, int64_t user_id,
                                         std::string session_id,
                                         int64_t read_seq) {
     if (user_id <= 0 || session_id.empty()) co_return false;
-    const Cmd cmd{"HSET",
-                  {ReadCacheKey(user_id), std::move(session_id),
-                   std::to_string(read_seq)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "HSET", ReadCacheKey(user_id), std::move(session_id),
+                   std::to_string(read_seq));
     co_return r.ok;
 }
 
 co::Task<std::optional<int64_t>> RedisStore::GetReadSeqCache(
     SeriesWork* cur, std::string session_id, int64_t user_id) {
     if (session_id.empty() || user_id <= 0) co_return std::nullopt;
-    const Cmd cmd{"GET", {ReadSeqKey(session_id, user_id)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "GET", ReadSeqKey(session_id, user_id));
     if (!r.ok || r.reply.is_nil()) co_return std::nullopt;
     co_return ReplyInt(r.reply);
 }
@@ -1477,10 +1701,8 @@ co::Task<std::optional<int64_t>> RedisStore::SetReadSeqMonotonic(
     int64_t read_seq) {
     if (session_id.empty() || user_id <= 0) co_return std::nullopt;
     if (read_seq < 0) read_seq = 0;
-    const Cmd cmd{"EVAL",
-                  {kReadSeqSetScript, "1", ReadSeqKey(session_id, user_id),
-                   std::to_string(read_seq)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushEvalSha(cur, LuaScript::ReadSeqSet, "1", ReadSeqKey(session_id, user_id),
+                   std::to_string(read_seq));
     if (!r.ok || !r.reply.is_array() || r.reply.size() < 2) co_return std::nullopt;
     const int64_t ok = r.reply[0].is_integer() ? r.reply[0].integer()
                                                : ReplyInt(r.reply[0]);
@@ -1493,8 +1715,7 @@ co::Task<std::optional<int64_t>> RedisStore::SetReadSeqMonotonic(
 co::Task<std::optional<std::string>> RedisStore::GetHotMessageJson(
     SeriesWork* cur, std::string session_id, int64_t msg_seq) {
     if (session_id.empty() || msg_seq <= 0) co_return std::nullopt;
-    const Cmd cmd{"GET", {HotKey(session_id)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "GET", HotKey(session_id));
     if (!r.ok || !r.reply.is_string()) co_return std::nullopt;
     const std::vector<HotRecord> records = ParseHotRecords(r.reply.data().s);
     for (const auto& rec : records) {
@@ -1508,14 +1729,11 @@ co::Task<bool> RedisStore::MarkHotMessageRecalled(SeriesWork* cur,
                                                   int64_t msg_seq,
                                                   std::string recalled_json) {
     if (session_id.empty() || msg_seq <= 0) co_return false;
-    const Cmd cmd{"EVAL",
-                  {kHotRecallScript,
-                   "1",
+    const CmdResult r = co_await PushEvalSha(cur, LuaScript::HotRecall, "1",
                    HotKey(session_id),
                    std::to_string(msg_seq),
                    std::move(recalled_json),
-                   std::to_string(hot_max_messages_)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+                   std::to_string(hot_max_messages_));
     if (!r.ok) {
         LOG_WARN("hot mark recalled failed session={} seq={}", session_id,
                  msg_seq);
@@ -1546,8 +1764,7 @@ co::Task<bool> RedisStore::SaveHiddenCache(SeriesWork* cur, int64_t user_id,
     }
     params.push_back("_hidden_loaded");
     params.push_back("1");
-    const Cmd cmd{"HSET", std::move(params)};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, RedisArgv("HSET", std::move(params)));
     co_return r.ok;
 }
 
@@ -1555,24 +1772,21 @@ co::Task<bool> RedisStore::AddHiddenCache(SeriesWork* cur, int64_t user_id,
                                           std::string session_id,
                                           int64_t msg_seq) {
     if (user_id <= 0 || session_id.empty() || msg_seq <= 0) co_return false;
-    const Cmd cmd{"HSET", {ReadCacheKey(user_id),
+    const CmdResult r = co_await PushCommand(cur, "HSET", ReadCacheKey(user_id),
                            "h:" + session_id + ":" + std::to_string(msg_seq),
-                           "1"}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+                           "1");
     co_return r.ok;
 }
 
 co::Task<bool> RedisStore::SetAdminFlag(SeriesWork* cur, int64_t user_id) {
     if (user_id <= 0) co_return false;
-    const Cmd cmd{"SET", {AdminKey(user_id), "1"}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "SET", AdminKey(user_id), "1");
     co_return r.ok;
 }
 
 co::Task<bool> RedisStore::GetAdminFlag(SeriesWork* cur, int64_t user_id) {
     if (user_id <= 0) co_return false;
-    const Cmd cmd{"GET", {AdminKey(user_id)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "GET", AdminKey(user_id));
     if (!r.ok || !r.reply.is_string()) co_return false;
     co_return r.reply.data().s == "1";
 }
@@ -1587,8 +1801,7 @@ co::Task<std::optional<int64_t>> RedisStore::GetLoginLockRemaining(
     // 账号与 IP 的 hash tag 不同，拆成两次 GET，禁止跨槽 MGET。
     for (const std::string& key :
          {LoginLockAccountKey(acct), LoginLockIpKey(ip_key)}) {
-        const Cmd cmd{"GET", {key}};
-        const CmdResult r = co_await Exec(cur, &cmd);
+        const CmdResult r = co_await PushCommand(cur, "GET", key);
         if (!r.ok) co_return std::nullopt;
         if (r.reply.is_nil()) continue;
         int64_t until_ms = 0;
@@ -1625,15 +1838,12 @@ co::Task<bool> RedisStore::RecordLoginFailure(SeriesWork* cur,
         {LoginFailIpKey(ip_key), LoginLockIpKey(ip_key)}};
     bool ok = true;
     for (const auto& [fail_key, lock_key] : pairs) {
-        const Cmd cmd{"EVAL",
-                      {kLoginFailureScript,
-                       "2",
+        const CmdResult r = co_await PushEvalSha(cur, LuaScript::LoginFailure, "2",
                        fail_key,
                        lock_key,
                        std::to_string(fail_max),
                        std::to_string(lock_seconds),
-                       std::to_string(until_ms)}};
-        const CmdResult r = co_await Exec(cur, &cmd);
+                       std::to_string(until_ms));
         if (!r.ok) {
             LOG_WARN("record login failure failed key={}", fail_key);
             ok = false;
@@ -1650,8 +1860,7 @@ co::Task<bool> RedisStore::ResetLoginFailures(SeriesWork* cur,
     bool ok = true;
     for (const std::string& key :
          {LoginFailAccountKey(acct), LoginFailIpKey(ip_key)}) {
-        const Cmd cmd{"DEL", {key}};
-        const CmdResult r = co_await Exec(cur, &cmd);
+        const CmdResult r = co_await PushCommand(cur, "DEL", key);
         ok = ok && r.ok;
     }
     co_return ok;
@@ -1664,14 +1873,11 @@ RedisStore::ConsumeRateLimit(SeriesWork* cur, std::string key, double burst,
         co_return RateLimitDecision{true, 0};
     }
     if (idle_ttl_ms <= 0) idle_ttl_ms = 600000;
-    const Cmd cmd{"EVAL",
-                  {kRateLimitScript,
-                   "1",
+    const CmdResult r = co_await PushEvalSha(cur, LuaScript::RateLimit, "1",
                    std::move(key),
                    std::to_string(burst),
                    std::to_string(rate_per_sec),
-                   std::to_string(idle_ttl_ms)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+                   std::to_string(idle_ttl_ms));
     if (!r.ok || !r.reply.is_array() || r.reply.size() < 2) {
         co_return std::nullopt;
     }
@@ -1685,31 +1891,27 @@ co::Task<bool> RedisStore::TryAcquireThrottle(SeriesWork* cur, std::string key,
                                               int ttl_seconds) {
     if (key.empty()) co_return false;
     if (ttl_seconds <= 0) ttl_seconds = 1;
-    const Cmd cmd{"SET", {std::move(key), "1", "NX", "EX",
-                          std::to_string(ttl_seconds)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "SET", std::move(key), "1", "NX", "EX",
+                          std::to_string(ttl_seconds));
     if (!r.ok) co_return false;
     co_return r.reply.is_string() && r.reply.data().s == "OK";
 }
 
 
-co::Task<RedisStore::IdempClaimResult> RedisStore::ClaimIdempotency(
-    SeriesWork* cur, int64_t user_id, std::string client_msg_id,
+co::Task<RedisStore::IdempClaimResult> RedisStore::ClaimClientMessage(
+    SeriesWork* cur, UserId user_id, std::string client_msg_id,
     std::string fingerprint, std::string owner, int pending_ttl_sec) {
     // 第 0 个备选 IdempError：任何参数 / Redis 错误都落到这里。
-    if (user_id <= 0 || client_msg_id.empty() || fingerprint.empty() ||
+    if (!user_id.valid() || client_msg_id.empty() || fingerprint.empty() ||
         owner.empty()) {
         co_return IdempClaimResult{};
     }
     if (pending_ttl_sec <= 0) pending_ttl_sec = 30;
-    const Cmd cmd{"EVAL",
-                  {kIdempClaimScript,
-                   "1",
-                   IdempKey(user_id, client_msg_id),
-                   std::move(fingerprint),
-                   std::move(owner),
-                   std::to_string(pending_ttl_sec)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const int64_t uid = user_id.value();
+    const CmdResult r = co_await PushEvalSha(
+        cur, LuaScript::IdempClaim, "1", IdempKey(uid, client_msg_id),
+        std::move(fingerprint), std::move(owner),
+        std::to_string(pending_ttl_sec));
     if (!r.ok || !r.reply.is_array() || r.reply.size() < 1) {
         co_return IdempClaimResult{};
     }
@@ -1738,75 +1940,166 @@ co::Task<RedisStore::IdempClaimResult> RedisStore::ClaimIdempotency(
     }
 }
 
-co::Task<bool> RedisStore::PrepareIdempotency(
-    SeriesWork* cur, int64_t user_id, std::string client_msg_id,
+co::Task<bool> RedisStore::PrepareClientMessage(
+    SeriesWork* cur, UserId user_id, std::string client_msg_id,
     std::string owner, std::string packed, int pending_ttl_sec) {
-    if (user_id <= 0 || client_msg_id.empty() || owner.empty() ||
+    if (!user_id.valid() || client_msg_id.empty() || owner.empty() ||
         packed.empty()) {
         co_return false;
     }
     if (pending_ttl_sec <= 0) pending_ttl_sec = 30;
-    const Cmd cmd{"EVAL",
-                  {kIdempPrepareScript,
-                   "1",
-                   IdempKey(user_id, client_msg_id),
-                   std::move(owner),
-                   std::move(packed),
-                   std::to_string(pending_ttl_sec)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const int64_t uid = user_id.value();
+    const CmdResult r = co_await PushEvalSha(
+        cur, LuaScript::IdempPrepare, "1", IdempKey(uid, client_msg_id),
+        std::move(owner), std::move(packed),
+        std::to_string(pending_ttl_sec));
     if (!r.ok) {
-        LOG_WARN("idemp prepare failed uid={} cid={}", user_id, client_msg_id);
+        LOG_WARN("idemp prepare failed uid={} cid={}", uid, client_msg_id);
         co_return false;
     }
     const int64_t ok = r.reply.is_integer() ? r.reply.integer()
                                             : ReplyInt(r.reply);
     co_return ok == 1;
+}
+
+co::Task<bool> RedisStore::CompleteClientMessage(
+    SeriesWork* cur, UserId user_id, std::string client_msg_id,
+    std::string owner, std::string packed, int done_ttl_sec) {
+    if (!user_id.valid() || client_msg_id.empty() || owner.empty() ||
+        packed.empty()) {
+        co_return false;
+    }
+    if (done_ttl_sec <= 0) done_ttl_sec = 86400;
+    const int64_t uid = user_id.value();
+    const CmdResult r = co_await PushEvalSha(
+        cur, LuaScript::IdempComplete, "1", IdempKey(uid, client_msg_id),
+        std::move(owner), std::move(packed), std::to_string(done_ttl_sec));
+    if (!r.ok) {
+        LOG_WARN("idemp complete failed uid={} cid={}", uid, client_msg_id);
+        co_return false;
+    }
+    const int64_t ok = r.reply.is_integer() ? r.reply.integer()
+                                            : ReplyInt(r.reply);
+    co_return ok == 1;
+}
+
+co::Task<bool> RedisStore::AbortClientMessage(SeriesWork* cur, UserId user_id,
+                                              std::string client_msg_id,
+                                              std::string owner) {
+    if (!user_id.valid() || client_msg_id.empty() || owner.empty()) {
+        co_return false;
+    }
+    const int64_t uid = user_id.value();
+    const CmdResult r = co_await PushEvalSha(
+        cur, LuaScript::IdempAbort, "1", IdempKey(uid, client_msg_id),
+        std::move(owner));
+    if (!r.ok) {
+        LOG_WARN("idemp abort failed uid={} cid={}", uid, client_msg_id);
+        co_return false;
+    }
+    const int64_t ok = r.reply.is_integer() ? r.reply.integer()
+                                            : ReplyInt(r.reply);
+    co_return ok == 1;
+}
+
+// 兼容旧签名：内部转强类型 UserId 后直接走上面的协程接口。
+co::Task<RedisStore::IdempClaimResult> RedisStore::ClaimIdempotency(
+    SeriesWork* cur, int64_t user_id, std::string client_msg_id,
+    std::string fingerprint, std::string owner, int pending_ttl_sec) {
+    co_return co_await ClaimClientMessage(
+        cur, UserId{user_id}, std::move(client_msg_id),
+        std::move(fingerprint), std::move(owner), pending_ttl_sec);
+}
+
+co::Task<bool> RedisStore::PrepareIdempotency(
+    SeriesWork* cur, int64_t user_id, std::string client_msg_id,
+    std::string owner, std::string packed, int pending_ttl_sec) {
+    co_return co_await PrepareClientMessage(
+        cur, UserId{user_id}, std::move(client_msg_id), std::move(owner),
+        std::move(packed), pending_ttl_sec);
 }
 
 co::Task<bool> RedisStore::CompleteIdempotency(
     SeriesWork* cur, int64_t user_id, std::string client_msg_id,
     std::string owner, std::string packed, int done_ttl_sec) {
-    if (user_id <= 0 || client_msg_id.empty() || owner.empty() ||
-        packed.empty()) {
-        co_return false;
-    }
-    if (done_ttl_sec <= 0) done_ttl_sec = 86400;
-    const Cmd cmd{"EVAL",
-                  {kIdempCompleteScript,
-                   "1",
-                   IdempKey(user_id, client_msg_id),
-                   std::move(owner),
-                   std::move(packed),
-                   std::to_string(done_ttl_sec)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
-    if (!r.ok) {
-        LOG_WARN("idemp complete failed uid={} cid={}", user_id, client_msg_id);
-        co_return false;
-    }
-    const int64_t ok = r.reply.is_integer() ? r.reply.integer()
-                                            : ReplyInt(r.reply);
-    co_return ok == 1;
+    co_return co_await CompleteClientMessage(
+        cur, UserId{user_id}, std::move(client_msg_id), std::move(owner),
+        std::move(packed), done_ttl_sec);
 }
 
 co::Task<bool> RedisStore::AbortIdempotency(SeriesWork* cur, int64_t user_id,
                                             std::string client_msg_id,
                                             std::string owner) {
-    if (user_id <= 0 || client_msg_id.empty() || owner.empty()) {
-        co_return false;
-    }
-    const Cmd cmd{"EVAL",
-                  {kIdempAbortScript,
-                   "1",
-                   IdempKey(user_id, client_msg_id),
-                   std::move(owner)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    co_return co_await AbortClientMessage(
+        cur, UserId{user_id}, std::move(client_msg_id), std::move(owner));
+}
+
+co::Task<bool> RedisStore::RoomJoinAtomic(SeriesWork* cur, int64_t room_id,
+                                            int64_t user_id,
+                                            std::string comet_id) {
+    if (room_id <= 0 || user_id <= 0 || comet_id.empty()) co_return false;
+    std::string member = comet_id + "|" + std::to_string(user_id);
+    const CmdResult r = co_await PushEvalSha(
+        cur, LuaScript::RoomJoin, "2", RoomOnlineKey(room_id),
+        RoomNodesKey(room_id), std::move(member), std::move(comet_id));
     if (!r.ok) {
-        LOG_WARN("idemp abort failed uid={} cid={}", user_id, client_msg_id);
+        LOG_WARN("room join atomic failed room={} user={}", room_id, user_id);
         co_return false;
     }
-    const int64_t ok = r.reply.is_integer() ? r.reply.integer()
-                                            : ReplyInt(r.reply);
-    co_return ok == 1;
+    co_return true;
+}
+
+co::Task<bool> RedisStore::RoomLeaveAtomic(SeriesWork* cur, int64_t room_id,
+                                           int64_t user_id,
+                                           std::string comet_id) {
+    if (room_id <= 0 || user_id <= 0 || comet_id.empty()) co_return false;
+    std::string member = comet_id + "|" + std::to_string(user_id);
+    std::string prefix = comet_id + "|";
+    const CmdResult r = co_await PushEvalSha(
+        cur, LuaScript::RoomLeave, "2", RoomOnlineKey(room_id),
+        RoomNodesKey(room_id), std::move(member), std::move(prefix),
+        std::move(comet_id));
+    if (!r.ok) {
+        LOG_WARN("room leave atomic failed room={} user={}", room_id, user_id);
+        co_return false;
+    }
+    co_return true;
+}
+
+co::Task<std::optional<int64_t>> RedisStore::GetRoomOnlineCount(
+    SeriesWork* cur, int64_t room_id) {
+    if (room_id <= 0) co_return std::nullopt;
+    const CmdResult r =
+        co_await PushCommand(cur, "SCARD", RoomOnlineKey(room_id));
+    if (!r.ok || !r.reply.is_integer()) co_return std::nullopt;
+    co_return r.reply.integer();
+}
+
+co::Task<std::optional<std::vector<std::string>>> RedisStore::GetRoomNodes(
+    SeriesWork* cur, int64_t room_id) {
+    if (room_id <= 0) co_return std::vector<std::string>{};
+    const CmdResult r =
+        co_await PushCommand(cur, "SMEMBERS", RoomNodesKey(room_id));
+    if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
+    std::vector<std::string> nodes;
+    nodes.reserve(r.reply.size());
+    for (size_t i = 0; i < r.reply.size(); ++i) {
+        if (r.reply[i].is_string()) {
+            std::string c = r.reply[i].data().s;
+            if (!c.empty()) nodes.push_back(std::move(c));
+        }
+    }
+    co_return nodes;
+}
+
+co::Task<std::optional<std::string>> RedisStore::GetConnComet(
+    SeriesWork* cur, int64_t user_id, std::string conn_id) {
+    if (user_id <= 0 || conn_id.empty()) co_return std::string();
+    const CmdResult r = co_await PushCommand(cur, "HGET", RouteKey(user_id),
+                                             std::move(conn_id));
+    if (!r.ok) co_return std::nullopt;
+    if (!r.reply.is_string()) co_return std::string();
+    co_return r.reply.data().s;
 }
 
 co::Task<bool> RedisStore::RecordRecallSeqs(SeriesWork* cur,
@@ -1822,16 +2115,13 @@ co::Task<bool> RedisStore::RecordRecallSeqs(SeriesWork* cur,
                    user_ids.end());
     // special:{sid} 与 recall:user:{uid} 的 hash tag 不同：先写 special
     // （单 key Lua），再逐用户串行 SADD（每个 key 槽位不同，不能多键命令）。
-    const Cmd special_cmd{"EVAL",
-                          {kRecordRecallScript, "1", SpecialSeqKey(session_id),
+    const CmdResult sr = co_await PushEvalSha(cur, LuaScript::RecordRecall, "1", SpecialSeqKey(session_id),
                            std::to_string(target_seq),
-                           std::to_string(control_seq)}};
-    const CmdResult sr = co_await Exec(cur, &special_cmd);
+                           std::to_string(control_seq));
     bool ok = sr.ok;
     for (int64_t uid : user_ids) {
         if (uid <= 0) continue;
-        const Cmd sadd_cmd{"SADD", {RecallUserKey(uid), session_id}};
-        const CmdResult r = co_await Exec(cur, &sadd_cmd);
+        const CmdResult r = co_await PushCommand(cur, "SADD", RecallUserKey(uid), session_id);
         ok = ok && r.ok;
     }
     if (!ok) {
@@ -1844,8 +2134,7 @@ co::Task<bool> RedisStore::RecordRecallSeqs(SeriesWork* cur,
 co::Task<std::optional<std::vector<std::string>>>
 RedisStore::GetRecallSessions(SeriesWork* cur, int64_t user_id) {
     if (user_id <= 0) co_return std::vector<std::string>{};
-    const Cmd cmd{"SMEMBERS", {RecallUserKey(user_id)}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "SMEMBERS", RecallUserKey(user_id));
     if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
     std::vector<std::string> out;
     out.reserve(r.reply.size());
@@ -1861,11 +2150,9 @@ co::Task<int64_t> RedisStore::CountSpecialSeqsAfter(SeriesWork* cur,
                                                     std::string session_id,
                                                     int64_t after_seq) {
     if (session_id.empty()) co_return 0;
-    const Cmd cmd{"ZCOUNT",
-                  {SpecialSeqKey(session_id),
+    const CmdResult r = co_await PushCommand(cur, "ZCOUNT", SpecialSeqKey(session_id),
                    "(" + std::to_string(after_seq < 0 ? 0 : after_seq),
-                   "+inf"}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+                   "+inf");
     if (!r.ok || !r.reply.is_integer()) co_return 0;
     co_return r.reply.integer();
 }
@@ -1880,9 +2167,8 @@ co::Task<bool> RedisStore::SaveUserGroups(SeriesWork* cur, int64_t user_id,
         if (!joined.empty()) joined += ",";
         joined += std::to_string(gid);
     }
-    const Cmd cmd{"HSET", {ReadCacheKey(user_id), "_groups", joined,
-                           "_groups_loaded", "1"}};
-    const CmdResult r = co_await Exec(cur, &cmd);
+    const CmdResult r = co_await PushCommand(cur, "HSET", ReadCacheKey(user_id), "_groups", joined,
+                           "_groups_loaded", "1");
     co_return r.ok;
 }
 
@@ -1895,8 +2181,7 @@ co::Task<bool> RedisStore::InvalidateUserGroupCache(
     // read:{uid} 的 tag 是用户维度，不能跨槽多键 DEL：逐用户串行删除。
     for (int64_t uid : user_ids) {
         if (uid <= 0) continue;
-        const Cmd cmd{"DEL", {ReadCacheKey(uid)}};
-        const CmdResult r = co_await Exec(cur, &cmd);
+        const CmdResult r = co_await PushCommand(cur, "DEL", ReadCacheKey(uid));
         ok = ok && r.ok;
     }
     co_return ok;

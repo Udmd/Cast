@@ -24,6 +24,14 @@ class LogicSrpcClient : public LogicClient {
         std::function<void(bool ok, UpstreamMessageReply reply)> cb) override;
     void ReportOffline(int64_t uid, const std::string& conn_id,
                        std::function<void(bool ok)> cb) override;
+    void ReportRoomJoin(int64_t user_id, int64_t room_id,
+                        const std::string& comet_id,
+                        const std::string& conn_id,
+                        std::function<void(int code)> cb) override;
+    void ReportRoomLeave(int64_t user_id, int64_t room_id,
+                         const std::string& comet_id,
+                         const std::string& conn_id,
+                         std::function<void(int code)> cb) override;
 
    private:
     class Impl;

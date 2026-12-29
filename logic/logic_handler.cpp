@@ -73,13 +73,14 @@ PushToCometRequest BuildRecord(const UpstreamMessageRequest& req,
 LogicHandler::LogicHandler(RedisStore* redis, KafkaProducer* producer,
                            MessageDao* messages, GroupDao* groups,
                            GroupCache* group_cache, SessionDao* sessions,
-                           const Config& cfg)
+                           RoomDao* rooms, const Config& cfg)
     : redis_(redis),
       producer_(producer),
       messages_(messages),
       groups_(groups),
       group_cache_(group_cache),
       sessions_(sessions),
+      rooms_(rooms),
       recent_store_(redis, messages, cfg.session_recent_keep),
       send_rate_(cfg),
       recall_window_sec_(cfg.recall_window_sec >= 0 ? cfg.recall_window_sec
@@ -93,6 +94,8 @@ LogicHandler::LogicHandler(RedisStore* redis, KafkaProducer* producer,
       idemp_done_ttl_sec_(cfg.idemp_done_ttl_sec > 0 ? cfg.idemp_done_ttl_sec
                                                      : 86400),
       seq_lease_batch_(cfg.seq_lease_batch > 0 ? cfg.seq_lease_batch : 100),
+      room_fanout_broadcast_(cfg.room_fanout_broadcast),
+      room_cache_ttl_ms_(cfg.room_cache_ttl_ms > 0 ? cfg.room_cache_ttl_ms : 0),
       admin_user_ids_(ParseAdminIds(cfg.admin_user_ids)),
       comet_addrs_(ParseCometTargets(cfg.comet_targets)) {
     // 单机默认部署兼容：logic.conf 没写 comet_targets 时也能把 typing 推到本机 comet-1。
@@ -163,7 +166,9 @@ co::Task<void> LogicHandler::SendUpstream(SeriesWork* series,
                  target.error().message);
         co_return;
     }
-    if (target->scene == SCENE_GROUP || target->group_id > 0) {
+    if (target->scene == SCENE_CHATROOM) {
+        co_await SendChatroom(series, target.value(), resp);
+    } else if (target->scene == SCENE_GROUP || target->group_id > 0) {
         co_await SendGroupChat(series, target.value(), resp);
     } else {
         co_await SendChat(series, target.value(), resp);
@@ -195,6 +200,77 @@ co::Task<void> LogicHandler::SendChat(SeriesWork* series,
 
     auto flow = UpstreamSendFlow::Create(MakeSendDeps(), series,
                                          std::move(request));
+    flow->set_on_done([resp](int code, const std::string& message,
+                             const ChatMessage& chat) {
+        if (code == 0) {
+            *resp->mutable_message() = chat;
+            SetError(resp->mutable_error(), 0, "ok");
+        } else {
+            SetError(resp->mutable_error(), code, message);
+        }
+    });
+    flow->Start();
+    co_return;
+}
+
+co::Task<std::optional<std::vector<std::string>>>
+LogicHandler::GetRoomNodesCached(SeriesWork* series, int64_t room_id) {
+    const int64_t now_ms = SteadyNowMs();
+    if (room_cache_ttl_ms_ > 0) {
+        bool hit = false;
+        std::vector<std::string> cached;
+        {
+            std::lock_guard<std::mutex> lock(room_nodes_mu_);
+            const auto it = room_nodes_cache_.find(room_id);
+            if (it != room_nodes_cache_.end() &&
+                it->second.expire_ms > now_ms) {
+                hit = true;
+                cached = it->second.nodes;
+            }
+        }
+        if (hit) co_return cached;
+    }
+    auto nodes = co_await redis_->GetRoomNodes(series, room_id);
+    if (!nodes) {
+        LOG_WARN("get room nodes failed room={}", room_id);
+        co_return std::nullopt;
+    }
+    if (room_cache_ttl_ms_ > 0) {
+        std::lock_guard<std::mutex> lock(room_nodes_mu_);
+        room_nodes_cache_[room_id] =
+            RoomNodesCacheEntry{now_ms + room_cache_ttl_ms_, *nodes};
+    }
+    co_return *nodes;
+}
+
+co::Task<void> LogicHandler::SendChatroom(SeriesWork* series,
+                                          const UpstreamTarget& target,
+                                          UpstreamMessageReply* resp) {
+    if (!target.room.valid()) {
+        SetError(resp->mutable_error(), 400, "room_id must be positive");
+        co_return;
+    }
+    UpstreamSendFlow::Request request;
+    request.from = target.from;
+    request.scene = SCENE_CHATROOM;
+    request.room = target.room;
+    request.session_id = target.session_id;
+    request.client_msg_id = target.client_msg_id;
+    request.content_json = target.content_json;
+    request.comet_id = target.comet_id;
+    request.conn_id = target.conn_id;
+    if (!room_fanout_broadcast_) {
+        // 定向兼容模式：读 room:{rid}:nodes（带进程内 TTL 缓存）。
+        // 若 Redis 失败仍允许发送落盘与 ACK，只是不产定向推送记录。
+        if (auto nodes = co_await GetRoomNodesCached(series, target.room.value())) {
+            request.room_nodes = std::move(*nodes);
+        }
+    }
+    auto flow = UpstreamSendFlow::Create(MakeSendDeps(), series,
+                                         std::move(request));
+    if (room_fanout_broadcast_) {
+        flow->set_diffusion_mode(true);
+    }
     flow->set_on_done([resp](int code, const std::string& message,
                              const ChatMessage& chat) {
         if (code == 0) {
@@ -608,6 +684,76 @@ co::Task<void> LogicHandler::HandleTyping(SeriesWork* series,
             LOG_WARN("typing push failed comet={} sid={} from={}", comet_id,
                      session_id, from.value());
         }
+    }
+    SetError(resp->mutable_error(), 0, "ok");
+}
+
+co::Task<void> LogicHandler::ReportRoomJoin(SeriesWork* series,
+                                              const ReportRoomJoinRequest* req,
+                                              ReportRoomJoinReply* resp) {
+    const UserId uid{req->user_id()};
+    const int64_t room_id = req->room_id();
+    if (!uid.valid() || room_id <= 0) {
+        SetError(resp->mutable_error(), 400, "invalid user_id or room_id");
+        co_return;
+    }
+    // 1. fencing 校验：conn_id 必须仍指向该来源 Comet 的在线路由。
+    if (!req->conn_id().empty()) {
+        const auto mapped = co_await redis_->GetConnComet(
+            series, uid.value(), req->conn_id());
+        if (!mapped) {
+            SetError(resp->mutable_error(), 503, "fencing check failed");
+            co_return;
+        }
+        if (mapped->empty() || *mapped != req->comet_id()) {
+            SetError(resp->mutable_error(), 409, "stale comet fencing");
+            co_return;
+        }
+    }
+    // 2. 查 room_member 资格（HTTP /api/chatroom/join 写，unsubscribe 删）。
+    if (!rooms_) {
+        SetError(resp->mutable_error(), 503, "room store unavailable");
+        co_return;
+    }
+    auto [ok, member, err] =
+        co_await co::Await<bool, bool, std::string>([&](auto done) {
+            rooms_->IsMember(series, room_id, uid.value(), std::move(done));
+        });
+    if (!ok) {
+        SetError(resp->mutable_error(), 503,
+                 fmt::format("query room member failed: {}", err));
+        co_return;
+    }
+    if (!member) {
+        SetError(resp->mutable_error(), 403, "not a room subscriber");
+        co_return;
+    }
+    // 3. Redis 原子更新在线计数与房间节点。
+    const bool joined = co_await redis_->RoomJoinAtomic(
+        series, room_id, uid.value(), req->comet_id());
+    if (!joined) {
+        SetError(resp->mutable_error(), 503, "room join failed");
+        co_return;
+    }
+    auto count = co_await redis_->GetRoomOnlineCount(series, room_id);
+    resp->set_online_count(count.value_or(0));
+    SetError(resp->mutable_error(), 0, "ok");
+}
+
+co::Task<void> LogicHandler::ReportRoomLeave(SeriesWork* series,
+                                             const ReportRoomLeaveRequest* req,
+                                             SimpleReply* resp) {
+    const UserId uid{req->user_id()};
+    const int64_t room_id = req->room_id();
+    if (!uid.valid() || room_id <= 0) {
+        SetError(resp->mutable_error(), 400, "invalid user_id or room_id");
+        co_return;
+    }
+    const bool left = co_await redis_->RoomLeaveAtomic(
+        series, room_id, uid.value(), req->comet_id());
+    if (!left) {
+        SetError(resp->mutable_error(), 503, "room leave failed");
+        co_return;
     }
     SetError(resp->mutable_error(), 0, "ok");
 }

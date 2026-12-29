@@ -51,6 +51,22 @@ bool BuildUpsertSql(const PushToCometRequest& req, int64_t max_seq,
         *sql = sql::session::UpsertGroup(session_id, *gid, max_seq);
         return true;
     }
+    if (req.scene() == SCENE_CHATROOM) {
+        int64_t room_id = req.room_id();
+        if (room_id <= 0) {
+            if (auto parsed = ParseRoomSessionId(session_id)) {
+                room_id = parsed->value();
+            }
+        }
+        if (room_id <= 0) {
+            if (err_msg)
+                *err_msg =
+                    fmt::format("invalid room session_id: {}", session_id);
+            return false;
+        }
+        *sql = sql::session::UpsertRoom(session_id, room_id, max_seq);
+        return true;
+    }
     if (err_msg) *err_msg = "unsupported scene";
     return false;
 }

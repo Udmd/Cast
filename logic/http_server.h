@@ -76,6 +76,10 @@ class HttpApiServer {
     co::Task<void> handleGroupMembers(RequestContextPtr ctx);
     // 聊天室
     co::Task<void> handleChatroomCreate(RequestContextPtr ctx);
+    co::Task<void> handleChatroomJoin(RequestContextPtr ctx);
+    co::Task<void> handleChatroomUnsubscribe(RequestContextPtr ctx);
+    co::Task<void> handleChatroomList(RequestContextPtr ctx);
+    co::Task<void> handleChatroomOnlineCount(RequestContextPtr ctx);
     // HTTP 发消息：与 WS SendUpstreamMessage 共用 UpstreamSendFlow。
     co::Task<void> handleMessageSend(RequestContextPtr ctx);
 

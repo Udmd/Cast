@@ -286,6 +286,10 @@ void HttpApiServer::onRequest(const RequestContextPtr& ctx) {
         {"/api/group/member_list", &HttpApiServer::handleGroupMembers},
         {"/api/chatroom/create", &HttpApiServer::handleChatroomCreate},
         {"/api/admin/chatroom/create", &HttpApiServer::handleChatroomCreate},
+        {"/api/chatroom/join", &HttpApiServer::handleChatroomJoin},
+        {"/api/chatroom/unsubscribe", &HttpApiServer::handleChatroomUnsubscribe},
+        {"/api/chatroom/list", &HttpApiServer::handleChatroomList},
+        {"/api/chatroom/online_count", &HttpApiServer::handleChatroomOnlineCount},
     };
     const auto it = kRoutes.find(ctx->path);
     if (it == kRoutes.end()) {
@@ -461,6 +465,27 @@ co::Task<bool> HttpApiServer::CheckSessionAccessEx(RequestContextPtr ctx,
                                                    const std::string& session_id,
                                                    int64_t* join_seq) {
     if (join_seq) *join_seq = 0;
+    if (const auto room = ParseRoomSessionId(session_id)) {
+        if (!deps_.rooms) {
+            finish_error(ctx, 500, "room store unavailable");
+            co_return false;
+        }
+        auto [ok, member, err] =
+            co_await co::Await<bool, bool, std::string>([&](auto done) {
+                deps_.rooms->IsMember(request_series(ctx), room->value(),
+                                      user_id, std::move(done));
+            });
+        if (!ok) {
+            finish_error(ctx, 500,
+                         fmt::format("query room member failed: {}", err));
+            co_return false;
+        }
+        if (!member) {
+            finish_error(ctx, 403, "forbidden: not a room subscriber");
+            co_return false;
+        }
+        co_return true;
+    }
     if (const auto gid = ParseGroupSessionId(session_id)) {
         if (!deps_.groups) {
             finish_error(ctx, 500, "group store unavailable");
