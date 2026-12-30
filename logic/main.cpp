@@ -1,8 +1,11 @@
 #include <csignal>
 #include <cstdio>
+#include <functional>
+#include <memory>
 #include <string>
 
 #include "config.h"
+#include "discovery/registry.h"
 #include "group_dao.h"
 #include "http_server.h"
 #include "kafka_producer.h"
@@ -68,9 +71,10 @@ namespace {
 // WaitGroup 仅用于进程退出，不要出现在请求路径。
 struct ShutdownWatch {
     WFFacilities::WaitGroup* wg{nullptr};
+    std::function<bool()> extra_stop;  // 运行期租约丢失等额外退出条件
     void schedule() {
         WFTaskFactory::create_timer_task(100 * 1000, [this](WFTimerTask*) {
-            if (ShutdownRequested()) {
+            if (ShutdownRequested() || (extra_stop && extra_stop())) {
                 wg->done();
                 return;
             }
@@ -154,13 +158,51 @@ int RunLogic(const Config& cfg) {
     }
     LOG_INFO("Logic HTTP server listening on port {}", cfg.http_port);
 
+    // etcd_endpoints 非空：独占 CAS 注册 /{naming_prefix}/logic/{logic_id}。
+    // 注册失败且 registry_strict=true 时拒绝启动；运行期租约丢失主动优雅退出。
+    std::unique_ptr<discovery::Registry> naming;
+    bool naming_registered = false;
+    if (!cfg.etcd_endpoints.empty()) {
+        naming = discovery::CreateRegistryFromConfig(cfg);
+        const std::string host =
+            cfg.advertise_host.empty() ? "127.0.0.1" : cfg.advertise_host;
+        const std::string addr = host + ":" + std::to_string(cfg.listen_port);
+        const std::string logic_id =
+            cfg.logic_id.empty() ? "logic-1" : cfg.logic_id;
+        naming_registered =
+            naming && naming->Register("logic", logic_id, addr);
+        if (!naming_registered) {
+            LOG_ERROR(
+                "Logic registry register failed key={} addr={} strict={}",
+                discovery::NamingKey(cfg.naming_prefix, "logic", logic_id),
+                addr, cfg.registry_strict ? "true" : "false");
+            if (cfg.registry_strict) {
+                LOG_ERROR("Logic startup refused: registry_strict=true");
+                http.stop();
+                rpc.Stop();
+                return 1;
+            }
+            naming.reset();
+        } else {
+            LOG_INFO("Logic registered key={} addr={}", naming->Key(), addr);
+        }
+    }
+
     WFFacilities::WaitGroup wait_group(1);
     ShutdownWatch watch;
     watch.wg = &wait_group;
+    watch.extra_stop = [&]() {
+        return naming && naming_registered && !naming->Healthy();
+    };
     watch.schedule();
     wait_group.wait();
 
-    LOG_INFO("Logic shutting down gracefully...");
+    if (naming && naming_registered && !naming->Healthy()) {
+        LOG_ERROR("Logic registry lease lost, shutting down gracefully...");
+    } else {
+        LOG_INFO("Logic shutting down gracefully...");
+    }
+    if (naming) naming->Stop();
     http.stop();
     rpc.Stop();
     LOG_INFO("Logic shutdown complete");

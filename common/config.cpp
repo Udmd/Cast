@@ -134,6 +134,38 @@ Config LoadConfig(const std::string& path) {
             http_port_set = true;
         } else if (key == "logic_grpc_target")
             cfg.logic_grpc_target = value;
+        else if (key == "rpc_protocol")
+            cfg.rpc_protocol = value;
+        else if (key == "etcd_endpoints")
+            cfg.etcd_endpoints = value;
+        else if (key == "naming_prefix")
+            cfg.naming_prefix = value;
+        else if (key == "advertise_host")
+            cfg.advertise_host = value;
+        else if (key == "instance_id")
+            cfg.instance_id = value;
+        else if (key == "registry_strict")
+            cfg.registry_strict =
+                ParseBoolOr(key, value, cfg.registry_strict);
+        else if (key == "logic_id")
+            cfg.logic_id = value;
+        else if (key == "logic_refresh_ms")
+            cfg.logic_refresh_ms = as_int(cfg.logic_refresh_ms);
+        else if (key == "etcd_lease_ttl_sec")
+            cfg.etcd_lease_ttl_sec = as_int(cfg.etcd_lease_ttl_sec);
+        else if (key == "etcd_keepalive_ms")
+            cfg.etcd_keepalive_ms = as_int(cfg.etcd_keepalive_ms);
+        else if (key == "etcd_request_timeout_ms")
+            cfg.etcd_request_timeout_ms =
+                as_int(cfg.etcd_request_timeout_ms);
+        else if (key == "presence_lease_sec")
+            cfg.presence_lease_sec = as_int(cfg.presence_lease_sec);
+        else if (key == "presence_heartbeat_ms")
+            cfg.presence_heartbeat_ms = as_int(cfg.presence_heartbeat_ms);
+        else if (key == "presence_renew_batch")
+            cfg.presence_renew_batch = as_int(cfg.presence_renew_batch);
+        else if (key == "route_cache_ttl_ms")
+            cfg.route_cache_ttl_ms = as_int(cfg.route_cache_ttl_ms);
 
         // ---- Kafka ----
         else if (key == "kafka_brokers")

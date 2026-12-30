@@ -57,7 +57,20 @@ class LogicHandler {
                                    const ReportRoomLeaveRequest* req,
                                    SimpleReply* resp);
 
+    // Comet 启动获取严格单调递增 fencing_token（INCR fence:{comet_id}）。
+    co::Task<void> AcquireCometFence(SeriesWork* series,
+                                     const AcquireCometFenceRequest* req,
+                                     AcquireCometFenceReply* resp);
+    // Comet 心跳续租：校验 fence 后按单批 ≤256 刷新 route/room expiry。
+    co::Task<void> RenewPresence(SeriesWork* series,
+                                 const RenewPresenceRequest* req,
+                                 RenewPresenceReply* resp);
+
    private:
+    // 0=通过；409=stale comet fencing token；503=Redis 出错。
+    co::Task<int> CheckCometFence(SeriesWork* series,
+                                  const std::string& comet_id,
+                                  const std::string& fencing_token);
     co::Task<void> SendChat(SeriesWork* series, const UpstreamTarget& target,
                             UpstreamMessageReply* resp);
     co::Task<void> SendGroupChat(SeriesWork* series,
@@ -100,6 +113,7 @@ class LogicHandler {
     int64_t seq_lease_batch_{100};
     bool room_fanout_broadcast_{true};
     int room_cache_ttl_ms_{1000};
+    int64_t presence_lease_ms_{30000};
     struct RoomNodesCacheEntry {
         int64_t expire_ms{0};
         std::vector<std::string> nodes;

@@ -3,8 +3,8 @@
 #
 # 用法:
 #   ./scripts/stop_all.sh          # 只停应用服务(logic/comet/job/web_demo)
-#   ./scripts/stop_all.sh --all    # 同时停止 Kafka 和 Redis
-#   ./scripts/stop_all.sh --clean  # 停止全部服务并清理 Redis/MySQL/Kafka 数据
+#   ./scripts/stop_all.sh --all    # 同时停止 etcd、Kafka 和 Redis
+#   ./scripts/stop_all.sh --clean  # 停止全部服务并清理 Redis/MySQL/Kafka/etcd 数据
 #
 # MySQL 连接参数可通过 MYSQL_HOST、MYSQL_PORT、MYSQL_USER、MYSQL_PASSWORD 覆盖。
 
@@ -42,8 +42,8 @@ log_error() { echo -e "${RED}[ERROR]${NC} $1" >&2; }
 usage() {
     echo "用法: $0 [--all | --clean]"
     echo "  无参数    只停止应用服务"
-    echo "  --all     停止应用服务、Kafka 和 Redis"
-    echo "  --clean   停止全部服务，清空 Redis、Kafka，并重新执行 sql/schema.sql"
+    echo "  --all     停止应用服务、etcd、Kafka 和 Redis"
+    echo "  --clean   停止全部服务，清空 Redis、Kafka、etcd，并重新执行 sql/schema.sql"
 }
 
 STOP_INFRA=false
@@ -88,6 +88,44 @@ setup_java() {
         export JAVA_HOME
         export PATH="$JAVA_HOME/bin:$PATH"
     fi
+}
+
+
+stop_etcd() {
+    local data_dir="${ETCD_DATA_DIR:-$PROJECT_ROOT/logs/etcd-data}"
+    local etcd_running=false
+    if ss -tln 2>/dev/null | grep -q ':2379 '; then
+        etcd_running=true
+    fi
+    if [ "$etcd_running" = false ]; then
+        if [ "$CLEAN_DATA" = true ] && [ -d "$data_dir" ]; then
+            log_info "etcd 未运行,清理数据目录: $data_dir"
+            rm -rf -- "$data_dir"
+        fi
+        return 0
+    fi
+    log_info "停止 etcd..."
+    pkill -x etcd 2>/dev/null || true
+    local count=0
+    while ss -tln 2>/dev/null | grep -q ':2379 '; do
+        sleep 1
+        count=$((count + 1))
+        if [ "$count" -ge 10 ]; then
+            log_warn "etcd 未在 10s 内退出,强制结束"
+            pkill -9 -x etcd 2>/dev/null || true
+            sleep 1
+            break
+        fi
+    done
+    if [ "$CLEAN_DATA" = true ] && [ -d "$data_dir" ]; then
+        log_info "清理 etcd 数据目录: $data_dir"
+        rm -rf -- "$data_dir"
+    fi
+    if ss -tln 2>/dev/null | grep -q ':2379 '; then
+        log_error "etcd 仍在监听 2379 端口"
+        return 1
+    fi
+    return 0
 }
 
 stop_kafka() {
@@ -219,6 +257,7 @@ main() {
 
     if [ "$STOP_INFRA" = true ]; then
         stop_redis || failed=1
+        stop_etcd || failed=1
         if ! stop_kafka; then
             failed=1
             kafka_stopped=false
@@ -241,11 +280,11 @@ main() {
     fi
 
     if [ "$CLEAN_DATA" = true ]; then
-        log_info "服务已停止,Redis/MySQL/Kafka 数据已清理"
+        log_info "服务已停止,Redis/MySQL/Kafka/etcd 数据已清理"
     else
         log_info "服务已停止"
         echo ""
-        echo "提示: --all 可停止 Kafka/Redis；--clean 可额外清理数据"
+        echo "提示: --all 可停止 etcd/Kafka/Redis；--clean 可额外清理数据"
     fi
     echo ""
 }

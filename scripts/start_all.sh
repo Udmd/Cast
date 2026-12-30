@@ -9,6 +9,8 @@
 #   JAVA_HOME   JDK 17 安装目录 (默认自动探测 ~/software、/home/*/software 下的 jdk-17*)
 #   BUILD_DIR   编译产物目录 (默认 build)
 #   CONF_DIR    配置目录 (默认 conf)；KAFKA_TOPIC 要创建的 topic (默认 push_to_comet)
+#   ETCD_BIN    etcd 可执行文件 (默认自动探测 /usr/local/bin/etcd、~/software)
+#   ETCD_DATA_DIR etcd 数据目录 (默认 logs/etcd-data)
 
 set -e
 
@@ -180,6 +182,65 @@ check_mysql() {
     exit 1
 }
 
+# 三份配置中任意一份配置了非空 etcd_endpoints 才需要 etcd。
+etcd_configured() {
+    local f
+    for f in "$CONF_DIR/logic.conf" "$CONF_DIR/comet.conf" "$CONF_DIR/job.conf"; do
+        [ -f "$f" ] || continue
+        if grep -qE '^[[:space:]]*etcd_endpoints[[:space:]]*=[[:space:]]*[^[:space:]#]+' "$f"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_etcd_bin() {
+    if [ -n "${ETCD_BIN:-}" ] && [ -x "$ETCD_BIN" ]; then
+        printf '%s\n' "$ETCD_BIN"
+        return 0
+    fi
+    if command -v etcd >/dev/null 2>&1; then
+        command -v etcd
+        return 0
+    fi
+    local candidate
+    for candidate in /usr/local/bin/etcd "$HOME/software/etcd" "$HOME"/software/etcd*/etcd; do
+        if [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+start_etcd() {
+    if check_port 2379 "etcd"; then
+        return 0
+    fi
+    if ! etcd_configured; then
+        log_info "配置中 etcd_endpoints 为空,跳过 etcd(静态配置回退)"
+        return 0
+    fi
+    local etcd_bin
+    if ! etcd_bin=$(find_etcd_bin); then
+        log_error "找不到 etcd(可设置 ETCD_BIN),但配置启用了 etcd_endpoints"
+        exit 1
+    fi
+    local data_dir="${ETCD_DATA_DIR:-$PROJECT_ROOT/logs/etcd-data}"
+    mkdir -p "$data_dir"
+    log_info "启动 etcd..."
+    setsid nohup "$etcd_bin" \
+        --name zvcast-etcd \
+        --data-dir "$data_dir" \
+        --listen-client-urls http://127.0.0.1:2379 \
+        --advertise-client-urls http://127.0.0.1:2379 \
+        --listen-peer-urls http://127.0.0.1:2380 \
+        --initial-advertise-peer-urls http://127.0.0.1:2380 \
+        --initial-cluster zvcast-etcd=http://127.0.0.1:2380 \
+        > "$LOG_DIR/etcd.log" 2>&1 < /dev/null &
+    wait_for_port 2379 "etcd" 30
+}
+
 # 应用服务统一从项目根目录启动,配置文件与 logs/ 目录都用相对路径
 start_service() {
     local name=$1 binary=$2 conf=$3
@@ -242,6 +303,7 @@ main() {
     # 基础设施
     check_mysql
     start_redis
+    start_etcd
     start_kafka
     create_topics
 
@@ -276,6 +338,7 @@ main() {
     echo "  - Logic SRPC:  localhost:9100"
     echo "  - Comet WS:    ws://localhost:9200"
     echo "  - Comet Push:  localhost:9205"
+    echo "  - etcd:        localhost:2379 (服务发现, 配置为空时静态回退)"
     echo "  - Kafka:       localhost:9092 (KRaft,无 ZooKeeper)"
     echo ""
     echo "日志目录: $LOG_DIR/"

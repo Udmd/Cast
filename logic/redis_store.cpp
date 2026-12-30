@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <coroutine>
 #include <cstdio>
 #include <cstring>
@@ -69,42 +70,169 @@ std::string MakeRedisUrl(const std::string& host, int port,
                   : fmt::format("redis://{}{}:{}", auth, host, port);
 }
 
-// 维护 route:<uid> (HASH conn→comet) 与派生 routecomet:<uid> (STRING 逗号去重)，
-// 供 500 人群扇出时一次 MGET 批量取路由。
+// 维护 route:{uid}:conns (HASH conn→comet|fence)、route:{uid}:expiry
+// (HASH conn→expire_ms) 与派生 route:{uid}:comets (STRING 逗号去重)。
+// 三个 key 共享 {uid} tag；过期时间通过 PEXPIREAT 同步到路由 key 上，
+// Comet 被 kill -9 且无人读取时也能在租约窗口内自动消失（G5）。
 constexpr const char* kRouteAddScript = R"lua(
-redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
-local vals = redis.call('HVALS', KEYS[1])
-local seen = {}
-local out = {}
-for i = 1, #vals do
-  local c = vals[i]
+local conns, expiry, comets = KEYS[1], KEYS[2], KEYS[3]
+local cid, comet, fence, expire_at = ARGV[1], ARGV[2], ARGV[3], ARGV[4]
+redis.call('HSET', conns, cid, comet .. '|' .. fence)
+redis.call('HSET', expiry, cid, expire_at)
+local all = redis.call('HGETALL', conns)
+local seen, out, maxexp = {}, {}, 0
+for i = 1, #all, 2 do
+  local value = all[i + 1]
+  local c = string.match(value, '^([^|]+)')
   if c and c ~= '' and not seen[c] then
     seen[c] = true
     out[#out + 1] = c
   end
+  local e = tonumber(redis.call('HGET', expiry, all[i])) or 0
+  if e > maxexp then maxexp = e end
 end
-redis.call('SET', KEYS[2], table.concat(out, ','))
+redis.call('SET', comets, table.concat(out, ','))
+if maxexp > 0 then
+  redis.call('PEXPIREAT', conns, maxexp)
+  redis.call('PEXPIREAT', expiry, maxexp)
+  redis.call('PEXPIREAT', comets, maxexp)
+end
 return 1
 )lua";
 
 constexpr const char* kRouteRemoveScript = R"lua(
-redis.call('HDEL', KEYS[1], ARGV[1])
-local vals = redis.call('HVALS', KEYS[1])
-local seen = {}
-local out = {}
-for i = 1, #vals do
-  local c = vals[i]
+local conns, expiry, comets = KEYS[1], KEYS[2], KEYS[3]
+redis.call('HDEL', conns, ARGV[1])
+redis.call('HDEL', expiry, ARGV[1])
+local all = redis.call('HGETALL', conns)
+local seen, out, maxexp = {}, {}, 0
+for i = 1, #all, 2 do
+  local value = all[i + 1]
+  local c = string.match(value, '^([^|]+)')
   if c and c ~= '' and not seen[c] then
     seen[c] = true
     out[#out + 1] = c
   end
+  local e = tonumber(redis.call('HGET', expiry, all[i])) or 0
+  if e > maxexp then maxexp = e end
 end
 if #out == 0 then
-  redis.call('DEL', KEYS[2])
+  redis.call('DEL', comets)
 else
-  redis.call('SET', KEYS[2], table.concat(out, ','))
+  redis.call('SET', comets, table.concat(out, ','))
+  redis.call('PEXPIREAT', conns, maxexp)
+  redis.call('PEXPIREAT', expiry, maxexp)
+  redis.call('PEXPIREAT', comets, maxexp)
 end
 return 1
+)lua";
+
+// 读路径惰性清理：剔除 expiry <= now_ms 或 fence 不匹配当前 fence:{comet} 的
+// 连接项（fence 映射由调用方预取后作为 ARGV 传入，Cluster 下避免跨槽）。
+// KEYS: conns, expiry, comets
+// ARGV: now_ms, pair_count, comet, fence, comet, fence, ...
+// 返回存活去重后的 comet_id 列表。
+constexpr const char* kRouteReadCleanScript = R"lua(
+local conns, expiry, comets = KEYS[1], KEYS[2], KEYS[3]
+local now = tonumber(ARGV[1])
+local npairs = tonumber(ARGV[2])
+local fences = {}
+local idx = 3
+for i = 1, npairs do
+  local c = ARGV[idx]
+  local f = ARGV[idx + 1]
+  idx = idx + 2
+  fences[c] = f
+end
+local all = redis.call('HGETALL', conns)
+local seen, out, maxexp, live = {}, {}, 0, 0
+for i = 1, #all, 2 do
+  local cid = all[i]
+  local value = all[i + 1]
+  local c, fence = string.match(value, '^([^|]*)|([^|]*)$')
+  if not c then c = value; fence = '' end
+  local e = tonumber(redis.call('HGET', expiry, cid)) or 0
+  local cur = fences[c]
+  local ok = (e > now) and (cur ~= nil) and (fence ~= '') and (cur == fence)
+  if ok then
+    live = live + 1
+    if not seen[c] then seen[c] = true; out[#out + 1] = c end
+    if e > maxexp then maxexp = e end
+  else
+    redis.call('HDEL', conns, cid)
+    redis.call('HDEL', expiry, cid)
+  end
+end
+if live == 0 then
+  redis.call('DEL', comets)
+else
+  redis.call('SET', comets, table.concat(out, ','))
+  redis.call('PEXPIREAT', conns, maxexp)
+  redis.call('PEXPIREAT', expiry, maxexp)
+  redis.call('PEXPIREAT', comets, maxexp)
+end
+return out
+)lua";
+
+// 心跳续租：KEYS 为每个用户 3 把（conns, expiry, comets）；
+// ARGV: now_ms, expire_at_ms, comet_id, fencing_token, nusers,
+//       然后逐用户: nconns, conn_id...
+// 先清本用户已过期项，再刷新本代连接 expiry（值含 comet|fence）。
+constexpr const char* kRouteRenewScript = R"lua(
+local now = tonumber(ARGV[1])
+local expire_at = ARGV[2]
+local comet = ARGV[3]
+local fence = ARGV[4]
+local nusers = tonumber(ARGV[5])
+local val = comet .. '|' .. fence
+local argi = 6
+local renewed = 0
+for ui = 1, nusers do
+  local connsKey = KEYS[(ui - 1) * 3 + 1]
+  local expKey = KEYS[(ui - 1) * 3 + 2]
+  local cometsKey = KEYS[(ui - 1) * 3 + 3]
+  local nconns = tonumber(ARGV[argi])
+  argi = argi + 1
+  local expall = redis.call('HGETALL', expKey)
+  for i = 1, #expall, 2 do
+    local e = tonumber(expall[i + 1]) or 0
+    if e <= now then
+      redis.call('HDEL', connsKey, expall[i])
+      redis.call('HDEL', expKey, expall[i])
+    end
+  end
+  for ci = 1, nconns do
+    local cid = ARGV[argi]
+    argi = argi + 1
+    local cur = redis.call('HGET', connsKey, cid)
+    if (not cur) or cur == val then
+      redis.call('HSET', connsKey, cid, val)
+      redis.call('HSET', expKey, cid, expire_at)
+      renewed = renewed + 1
+    end
+  end
+  local all = redis.call('HGETALL', connsKey)
+  local seen, out, maxexp = {}, {}, 0
+  for i = 1, #all, 2 do
+    local value = all[i + 1]
+    local c = string.match(value, '^([^|]+)')
+    if c and c ~= '' and not seen[c] then
+      seen[c] = true
+      out[#out + 1] = c
+    end
+    local e = tonumber(redis.call('HGET', expKey, all[i])) or 0
+    if e > maxexp then maxexp = e end
+  end
+  if #out == 0 then
+    redis.call('DEL', cometsKey)
+  else
+    redis.call('SET', cometsKey, table.concat(out, ','))
+    redis.call('PEXPIREAT', connsKey, maxexp)
+    redis.call('PEXPIREAT', expKey, maxexp)
+    redis.call('PEXPIREAT', cometsKey, maxexp)
+  end
+end
+return renewed
 )lua";
 
 std::string TokenKey(const std::string& token) {
@@ -115,6 +243,12 @@ std::string RouteKey(int64_t uid) {
 }
 std::string RouteCometKey(int64_t uid) {
     return "route:{" + std::to_string(uid) + "}:comets";
+}
+std::string RouteExpiryKey(int64_t uid) {
+    return "route:{" + std::to_string(uid) + "}:expiry";
+}
+std::string FenceKey(const std::string& comet_id) {
+    return "fence:{" + comet_id + "}";
 }
 std::string SeqKey(const std::string& sid) { return "session:{" + sid + "}:seq"; }
 std::string SeqCeilKey(const std::string& sid) {
@@ -293,6 +427,9 @@ std::string RoomOnlineKey(int64_t room_id) {
 }
 std::string RoomNodesKey(int64_t room_id) {
     return "room:{" + std::to_string(room_id) + "}:nodes";
+}
+std::string RoomExpiryKey(int64_t room_id) {
+    return "room:{" + std::to_string(room_id) + "}:expiry";
 }
 
 // 消息幂等 Claim：KEYS[1]=idemp:{uid}:{cid}
@@ -543,44 +680,184 @@ redis.call('ZADD', special, ARGV[2], ARGV[2])
 return 1
 )lua";
 
-// 聊天室进房：KEYS[1]=room:{rid}:online, KEYS[2]=room:{rid}:nodes
-// ARGV[1]=member(comet|uid), ARGV[2]=comet_id
-// 原子 SADD 在线成员与房间节点，返回在线人数。
+// 聊天室进房：KEYS[1]=online, KEYS[2]=nodes, KEYS[3]=expiry
+// ARGV[1]=member(comet|fence|uid), ARGV[2]=comet, ARGV[3]=fence_field(comet|fence),
+// ARGV[4]=expire_at_ms
 constexpr const char* kRoomJoinScript = R"lua(
-local online = KEYS[1]
-local nodes = KEYS[2]
+local online, nodes, expiry = KEYS[1], KEYS[2], KEYS[3]
 redis.call('SADD', online, ARGV[1])
 redis.call('SADD', nodes, ARGV[2])
-return redis.call('SCARD', online)
+redis.call('HSET', expiry, ARGV[3], ARGV[4])
+local all = redis.call('HGETALL', expiry)
+local maxexp = 0
+for i = 1, #all, 2 do
+  local e = tonumber(all[i + 1]) or 0
+  if e > maxexp then maxexp = e end
+end
+if maxexp > 0 then
+  redis.call('PEXPIREAT', online, maxexp)
+  redis.call('PEXPIREAT', nodes, maxexp)
+  redis.call('PEXPIREAT', expiry, maxexp)
+end
+return 1
 )lua";
 
-// 聊天室离房：KEYS[1]=room:{rid}:online, KEYS[2]=room:{rid}:nodes
-// ARGV[1]=member(comet|uid), ARGV[2]=comet_id| 前缀, ARGV[3]=comet_id
-// SREM 后若该 Comet 在房间已无在线用户，则 SREM nodes 中的该 Comet。
+// 聊天室离房：KEYS[1]=online, KEYS[2]=nodes, KEYS[3]=expiry
+// ARGV[1]=member(comet|fence|uid), ARGV[2]=comet, ARGV[3]=fence_field(comet|fence)
 constexpr const char* kRoomLeaveScript = R"lua(
-local online = KEYS[1]
-local nodes = KEYS[2]
-local member = ARGV[1]
-local prefix = ARGV[2]
-local comet = ARGV[3]
+local online, nodes, expiry = KEYS[1], KEYS[2], KEYS[3]
+local member, comet, field = ARGV[1], ARGV[2], ARGV[3]
 redis.call('SREM', online, member)
-local left = redis.call('SMEMBERS', online)
-local has = false
-for i = 1, #left do
-  if string.sub(left[i], 1, #prefix) == prefix then
-    has = true
-    break
+local members = redis.call('SMEMBERS', online)
+local c_prefix = comet .. '|'
+local f_prefix = field .. '|'
+local has_comet, has_fence = false, false
+for i = 1, #members do
+  local m = members[i]
+  if string.sub(m, 1, #c_prefix) == c_prefix then has_comet = true end
+  if string.sub(m, 1, #f_prefix) == f_prefix then has_fence = true end
+end
+if not has_comet then redis.call('SREM', nodes, comet) end
+if not has_fence then redis.call('HDEL', expiry, field) end
+if #members == 0 then
+  redis.call('DEL', online, nodes, expiry)
+  return 1
+end
+local all = redis.call('HGETALL', expiry)
+local maxexp = 0
+for i = 1, #all, 2 do
+  local e = tonumber(all[i + 1]) or 0
+  if e > maxexp then maxexp = e end
+end
+if maxexp > 0 then
+  redis.call('PEXPIREAT', online, maxexp)
+  redis.call('PEXPIREAT', nodes, maxexp)
+  redis.call('PEXPIREAT', expiry, maxexp)
+end
+return 1
+)lua";
+
+// 心跳刷新房间租约：KEYS online,nodes,expiry
+// ARGV: now_ms, expire_at_ms, field(comet|fence), comet_id
+constexpr const char* kRoomRenewScript = R"lua(
+local online, nodes, expiry = KEYS[1], KEYS[2], KEYS[3]
+local now = tonumber(ARGV[1])
+local expire_at = ARGV[2]
+local field = ARGV[3]
+local expiry_all = redis.call('HGETALL', expiry)
+for i = 1, #expiry_all, 2 do
+  local f = expiry_all[i]
+  local e = tonumber(expiry_all[i + 1]) or 0
+  if e <= now then
+    local prefix = f .. '|'
+    local members = redis.call('SMEMBERS', online)
+    for j = 1, #members do
+      if string.sub(members[j], 1, #prefix) == prefix then
+        redis.call('SREM', online, members[j])
+      end
+    end
+    redis.call('HDEL', expiry, f)
   end
 end
-if not has then
-  redis.call('SREM', nodes, comet)
+redis.call('HSET', expiry, field, expire_at)
+local members = redis.call('SMEMBERS', online)
+local comets = {}
+for i = 1, #members do
+  local c = string.match(members[i], '^([^|]+)')
+  if c and c ~= '' then comets[c] = true end
 end
-return redis.call('SCARD', online)
+redis.call('DEL', nodes)
+for c, _ in pairs(comets) do redis.call('SADD', nodes, c) end
+local maxexp = 0
+expiry_all = redis.call('HGETALL', expiry)
+for i = 1, #expiry_all, 2 do
+  local e = tonumber(expiry_all[i + 1]) or 0
+  if e > maxexp then maxexp = e end
+end
+if maxexp > 0 then
+  redis.call('PEXPIREAT', online, maxexp)
+  redis.call('PEXPIREAT', nodes, maxexp)
+  redis.call('PEXPIREAT', expiry, maxexp)
+end
+return 1
+)lua";
+
+// 读路径惰性清理房间在线：剔除 expiry<=now 或 fence 不匹配当前 fence 的项，
+// 重建 nodes 并返回 {online_count, comet1, comet2, ...}。
+// KEYS online,nodes,expiry；ARGV: now_ms, pair_count, comet,fence,...
+constexpr const char* kRoomReadCleanScript = R"lua(
+local online, nodes, expiry = KEYS[1], KEYS[2], KEYS[3]
+local now = tonumber(ARGV[1])
+local npairs = tonumber(ARGV[2])
+local fences = {}
+local idx = 3
+for i = 1, npairs do
+  fences[ARGV[idx]] = ARGV[idx + 1]
+  idx = idx + 2
+end
+local members = redis.call('SMEMBERS', online)
+local uids, comets, uidcount = {}, {}, 0
+for i = 1, #members do
+  local m = members[i]
+  local comet, fence, uid = string.match(m, '^([^|]+)|([^|]*)|([^|]+)$')
+  if not comet then
+    comet, uid = string.match(m, '^([^|]+)|([^|]+)$')
+    fence = ''
+  end
+  local live = false
+  if comet and uid and fence ~= '' then
+    local cur = fences[comet]
+    local field = comet .. '|' .. fence
+    local e = tonumber(redis.call('HGET', expiry, field)) or 0
+    if cur ~= nil and cur == fence and e > now then live = true end
+  end
+  if live then
+    if not uids[uid] then
+      uids[uid] = true
+      uidcount = uidcount + 1
+    end
+    comets[comet] = true
+  else
+    redis.call('SREM', online, m)
+  end
+end
+local expiry_all = redis.call('HGETALL', expiry)
+for i = 1, #expiry_all, 2 do
+  local f = expiry_all[i]
+  local e = tonumber(expiry_all[i + 1]) or 0
+  local c, fe = string.match(f, '^([^|]+)|([^|]*)$')
+  local cur = c and fences[c] or nil
+  if e <= now or (cur ~= nil and fe ~= cur) then
+    redis.call('HDEL', expiry, f)
+  end
+end
+redis.call('DEL', nodes)
+local out = {uidcount}
+for c, _ in pairs(comets) do
+  redis.call('SADD', nodes, c)
+  out[#out + 1] = c
+end
+local maxexp = 0
+expiry_all = redis.call('HGETALL', expiry)
+for i = 1, #expiry_all, 2 do
+  local e = tonumber(expiry_all[i + 1]) or 0
+  if e > maxexp then maxexp = e end
+end
+if maxexp > 0 then
+  redis.call('PEXPIREAT', online, maxexp)
+  redis.call('PEXPIREAT', nodes, maxexp)
+  redis.call('PEXPIREAT', expiry, maxexp)
+elseif redis.call('SCARD', online) == 0 then
+  redis.call('DEL', online, nodes, expiry)
+end
+return out
 )lua";
 
 constexpr const char* const kScriptSources[] = {
     kRouteAddScript,        // RouteAdd
     kRouteRemoveScript,     // RouteRemove
+    kRouteReadCleanScript,  // RouteReadClean
+    kRouteRenewScript,      // RouteRenew
     kSeqTryNextScript,      // SeqTryNext
     kSeqApplyLeaseScript,   // SeqApplyLease
     kSeqResetScript,        // SeqReset
@@ -599,8 +876,10 @@ constexpr const char* const kScriptSources[] = {
     kRecordRecallScript,    // RecordRecall
     kRoomJoinScript,        // RoomJoin
     kRoomLeaveScript,       // RoomLeave
+    kRoomRenewScript,       // RoomRenew
+    kRoomReadCleanScript,   // RoomReadClean
 };
-static_assert(sizeof(kScriptSources) / sizeof(kScriptSources[0]) == 20,
+static_assert(sizeof(kScriptSources) / sizeof(kScriptSources[0]) == 24,
               "LuaScript enum and kScriptSources must stay in sync");
 
 struct HotRecord {
@@ -645,6 +924,32 @@ int64_t ReplyInt(const RedisReply& reply) {
     } catch (...) {
         return 0;
     }
+}
+
+int64_t NowMsSystem() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+std::string ValueComet(const std::string& raw) {
+    const size_t pos = raw.find('|');
+    return pos == std::string::npos ? raw : raw.substr(0, pos);
+}
+
+bool ParseFenceValue(const RedisReply& reply, std::string* out) {
+    if (!out) return false;
+    out->clear();
+    if (reply.is_nil()) return true;
+    if (reply.is_string()) {
+        *out = reply.data().s;
+        return true;
+    }
+    if (reply.is_integer()) {
+        *out = std::to_string(reply.integer());
+        return true;
+    }
+    return true;
 }
 
 std::string TrimCopy(const std::string& s) {
@@ -1274,37 +1579,119 @@ co::Task<int64_t> RedisStore::GetUserIdByToken(SeriesWork* cur, std::string toke
     co_return uid > 0 ? uid : 0;
 }
 
+co::Task<int64_t> RedisStore::AcquireCometFence(SeriesWork* cur,
+                                              std::string comet_id) {
+    if (comet_id.empty()) co_return 0;
+    const CmdResult r =
+        co_await PushCommand(cur, "INCR", FenceKey(comet_id));
+    if (!r.ok || !r.reply.is_integer()) co_return 0;
+    const int64_t fence = r.reply.integer();
+    co_return fence > 0 ? fence : 0;
+}
+
+co::Task<std::optional<int64_t>> RedisStore::GetCometFence(
+    SeriesWork* cur, std::string comet_id) {
+    if (comet_id.empty()) co_return int64_t{0};
+    const CmdResult r = co_await PushCommand(cur, "GET", FenceKey(comet_id));
+    if (!r.ok) co_return std::nullopt;
+    if (r.reply.is_nil()) co_return int64_t{0};
+    const int64_t fence = ReplyInt(r.reply);
+    co_return fence > 0 ? fence : 0;
+}
+
 co::Task<bool> RedisStore::AddRoute(SeriesWork* cur, int64_t user_id,
-                                    std::string conn_id, std::string comet_id) {
-    if (user_id <= 0 || conn_id.empty() || comet_id.empty()) co_return false;
-    const CmdResult r = co_await PushEvalSha(cur, LuaScript::RouteAdd, "2", RouteKey(user_id),
-                   RouteCometKey(user_id), std::move(conn_id),
-                   std::move(comet_id));
+                                    std::string conn_id, std::string comet_id,
+                                    std::string fencing_token,
+                                    int64_t expire_at_ms) {
+    if (user_id <= 0 || conn_id.empty() || comet_id.empty() ||
+        fencing_token.empty()) {
+        co_return false;
+    }
+    if (expire_at_ms <= 0) expire_at_ms = NowMsSystem() + 30000;
+    const CmdResult r = co_await PushEvalSha(
+        cur, LuaScript::RouteAdd, "3", RouteKey(user_id),
+        RouteExpiryKey(user_id), RouteCometKey(user_id), std::move(conn_id),
+        std::move(comet_id), std::move(fencing_token),
+        std::to_string(expire_at_ms));
     co_return r.ok;
+}
+
+co::Task<bool> RedisStore::AddRoute(SeriesWork* cur, int64_t user_id,
+                                    std::string conn_id,
+                                    std::string comet_id) {
+    // 兼容旧签名：无 fencing 的旧代探测条目，使用默认短租约。
+    co_return co_await AddRoute(cur, user_id, std::move(conn_id),
+                                std::move(comet_id), std::string("0"),
+                                NowMsSystem() + 30000);
 }
 
 co::Task<bool> RedisStore::RemoveRoute(SeriesWork* cur, int64_t user_id,
                                        std::string conn_id) {
     if (user_id <= 0 || conn_id.empty()) co_return false;
-    const CmdResult r = co_await PushEvalSha(cur, LuaScript::RouteRemove, "2", RouteKey(user_id),
-                   RouteCometKey(user_id), std::move(conn_id));
+    const CmdResult r = co_await PushEvalSha(
+        cur, LuaScript::RouteRemove, "3", RouteKey(user_id),
+        RouteExpiryKey(user_id), RouteCometKey(user_id), std::move(conn_id));
     co_return r.ok;
 }
 
 co::Task<std::optional<std::vector<std::string>>> RedisStore::GetUserRoutes(
     SeriesWork* cur, int64_t user_id) {
-    const CmdResult r = co_await PushCommand(cur, "HVALS", RouteKey(user_id));
-    if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
+    if (user_id <= 0) co_return std::vector<std::string>{};
+    // 1) 读原始 conns，收集涉及的 comet 列表。
+    const CmdResult raw =
+        co_await PushCommand(cur, "HGETALL", RouteKey(user_id));
+    if (!raw.ok || !raw.reply.is_array()) co_return std::nullopt;
     std::vector<std::string> comets;
-    comets.reserve(r.reply.size());
-    for (size_t i = 0; i < r.reply.size(); ++i) {
-        std::string c = r.reply[i].data().s;
-        if (!c.empty()) comets.push_back(std::move(c));
+    for (size_t i = 0; i + 1 < raw.reply.size(); i += 2) {
+        if (!raw.reply[i + 1].is_string()) continue;
+        std::string comet =
+            ValueComet(raw.reply[i + 1].data().s);
+        if (!comet.empty()) comets.push_back(std::move(comet));
     }
-    // 同一用户多条连接可能在同一台 Comet：每台只推一次。
     std::sort(comets.begin(), comets.end());
     comets.erase(std::unique(comets.begin(), comets.end()), comets.end());
-    co_return comets;
+
+    // 2) 预取当前各 comet 的 fence（不同 hash tag，Cluster 下不可放进同一 Lua）。
+    std::vector<std::pair<std::string, std::string>> fences;
+    fences.reserve(comets.size());
+    for (const auto& comet : comets) {
+        const CmdResult fr =
+            co_await PushCommand(cur, "GET", FenceKey(comet));
+        if (!fr.ok) co_return std::nullopt;
+        std::string fence;
+        ParseFenceValue(fr.reply, &fence);
+        fences.emplace_back(comet, std::move(fence));
+    }
+
+    // 3) Lua 惰性清理过期 / fence 不匹配项并返回存活 comet 列表。
+    const int64_t now_ms = NowMsSystem();
+    RedisArgv eval;
+    eval.cmd = "EVALSHA";
+    eval.params.push_back(std::string());
+    eval.params.push_back("3");
+    eval.params.push_back(RouteKey(user_id));
+    eval.params.push_back(RouteExpiryKey(user_id));
+    eval.params.push_back(RouteCometKey(user_id));
+    eval.params.push_back(std::to_string(now_ms));
+    eval.params.push_back(std::to_string(fences.size()));
+    for (const auto& [comet, fence] : fences) {
+        eval.params.push_back(comet);
+        eval.params.push_back(fence);
+    }
+    const CmdResult r =
+        co_await EvalSha(cur, LuaScript::RouteReadClean, std::move(eval));
+    if (!r.ok) co_return std::nullopt;
+    std::vector<std::string> live;
+    if (r.reply.is_array()) {
+        for (size_t i = 0; i < r.reply.size(); ++i) {
+            if (!r.reply[i].is_string()) continue;
+            std::string c = r.reply[i].data().s;
+            if (!c.empty()) live.push_back(std::move(c));
+        }
+    }
+    std::sort(live.begin(), live.end());
+    live.erase(std::unique(live.begin(), live.end()), live.end());
+    co_return live;
 }
 
 co::Task<std::optional<std::unordered_map<int64_t, std::vector<std::string>>>>
@@ -1317,27 +1704,105 @@ RedisStore::GetUserRoutesBatch(SeriesWork* cur, std::vector<int64_t> user_ids) {
                    user_ids.end());
     std::unordered_map<int64_t, std::vector<std::string>> out;
     if (user_ids.empty()) co_return out;
-    // Cluster 下不同用户的 key 可能在不同 slot，MGET 会 CROSSSLOT：
-    // 拆成逐用户 GET 串行执行。
     for (int64_t uid : user_ids) {
-        const CmdResult r = co_await PushCommand(cur, "GET", RouteCometKey(uid));
-        if (!r.ok) co_return std::nullopt;
-        std::vector<std::string> comets;
-        if (r.reply.is_string()) {
-            const std::string raw = r.reply.data().s;
-            size_t pos = 0;
-            while (pos < raw.size()) {
-                const size_t comma = raw.find(',', pos);
-                const size_t end =
-                    comma == std::string::npos ? raw.size() : comma;
-                if (end > pos) comets.push_back(raw.substr(pos, end - pos));
-                if (comma == std::string::npos) break;
-                pos = comma + 1;
-            }
-        }
-        out.emplace(uid, std::move(comets));
+        auto routes = co_await GetUserRoutes(cur, uid);
+        if (!routes) co_return std::nullopt;
+        out.emplace(uid, std::move(*routes));
     }
     co_return out;
+}
+
+co::Task<std::optional<RedisStore::PresenceRenewResult>>
+RedisStore::RenewPresence(SeriesWork* cur, std::string comet_id,
+                          std::string fencing_token,
+                          std::vector<PresenceRenewConn> conns,
+                          std::vector<PresenceRenewRoom> rooms,
+                          int64_t now_ms, int64_t expire_at_ms) {
+    PresenceRenewResult result;
+    const size_t kMaxLogicBatch = 256;
+    // ---- route expiry 刷新：单批 ≤256；Cluster 下按 slot 分组 ----
+    for (size_t offset = 0; offset < conns.size(); offset += kMaxLogicBatch) {
+        const size_t end = std::min(conns.size(), offset + kMaxLogicBatch);
+        std::vector<PresenceRenewConn> chunk(conns.begin() + offset,
+                                             conns.begin() + end);
+        std::vector<std::vector<PresenceRenewConn>> groups;
+        if (!cluster_mode_) {
+            groups.push_back(std::move(chunk));
+        } else {
+            std::map<uint16_t, std::vector<PresenceRenewConn>> by_slot;
+            for (auto& c : chunk) {
+                if (c.user_id <= 0 || c.conn_id.empty()) continue;
+                const uint16_t slot = RedisKeySlot(RouteKey(c.user_id));
+                by_slot[slot].push_back(std::move(c));
+            }
+            for (auto& [slot, group] : by_slot) {
+                (void)slot;
+                groups.push_back(std::move(group));
+            }
+        }
+        for (auto& group : groups) {
+            std::vector<int64_t> uids;
+            std::unordered_map<int64_t, size_t> uid_pos;
+            std::vector<std::vector<std::string>> user_conns;
+            for (auto& c : group) {
+                if (c.user_id <= 0 || c.conn_id.empty()) continue;
+                auto it = uid_pos.find(c.user_id);
+                size_t pos = 0;
+                if (it == uid_pos.end()) {
+                    pos = uids.size();
+                    uid_pos.emplace(c.user_id, pos);
+                    uids.push_back(c.user_id);
+                    user_conns.emplace_back();
+                } else {
+                    pos = it->second;
+                }
+                user_conns[pos].push_back(std::move(c.conn_id));
+            }
+            if (uids.empty()) continue;
+            RedisArgv eval;
+            eval.cmd = "EVALSHA";
+            eval.params.push_back(std::string());
+            eval.params.push_back(std::to_string(uids.size() * 3));
+            for (int64_t uid : uids) {
+                eval.params.push_back(RouteKey(uid));
+                eval.params.push_back(RouteExpiryKey(uid));
+                eval.params.push_back(RouteCometKey(uid));
+            }
+            eval.params.push_back(std::to_string(now_ms));
+            eval.params.push_back(std::to_string(expire_at_ms));
+            eval.params.push_back(comet_id);
+            eval.params.push_back(fencing_token);
+            eval.params.push_back(std::to_string(uids.size()));
+            for (size_t i = 0; i < uids.size(); ++i) {
+                eval.params.push_back(std::to_string(user_conns[i].size()));
+                for (const auto& cid : user_conns[i]) {
+                    eval.params.push_back(cid);
+                }
+            }
+            const CmdResult r =
+                co_await EvalSha(cur, LuaScript::RouteRenew, std::move(eval));
+            if (!r.ok) co_return std::nullopt;
+            result.renewed_conns += ReplyInt(r.reply);
+        }
+    }
+
+    // ---- room expiry 刷新：每批 ≤256 个房间 ----
+    const std::string field = comet_id + "|" + fencing_token;
+    for (size_t offset = 0; offset < rooms.size(); offset += kMaxLogicBatch) {
+        const size_t end = std::min(rooms.size(), offset + kMaxLogicBatch);
+        for (size_t i = offset; i < end; ++i) {
+            const int64_t room_id = rooms[i].room_id;
+            if (room_id <= 0) continue;
+            const CmdResult r = co_await PushEvalSha(
+                cur, LuaScript::RoomRenew, "3", RoomOnlineKey(room_id),
+                RoomNodesKey(room_id), RoomExpiryKey(room_id),
+                std::to_string(now_ms), std::to_string(expire_at_ms), field,
+                comet_id);
+            if (!r.ok) co_return std::nullopt;
+            ++result.renewed_rooms;
+        }
+    }
+    co_return result;
 }
 
 co::Task<int64_t> RedisStore::GetSessionSeq(SeriesWork* cur,
@@ -2035,13 +2500,22 @@ co::Task<bool> RedisStore::AbortIdempotency(SeriesWork* cur, int64_t user_id,
 }
 
 co::Task<bool> RedisStore::RoomJoinAtomic(SeriesWork* cur, int64_t room_id,
-                                            int64_t user_id,
-                                            std::string comet_id) {
-    if (room_id <= 0 || user_id <= 0 || comet_id.empty()) co_return false;
-    std::string member = comet_id + "|" + std::to_string(user_id);
+                                           int64_t user_id,
+                                           std::string comet_id,
+                                           std::string fencing_token,
+                                           int64_t expire_at_ms) {
+    if (room_id <= 0 || user_id <= 0 || comet_id.empty() ||
+        fencing_token.empty()) {
+        co_return false;
+    }
+    if (expire_at_ms <= 0) expire_at_ms = NowMsSystem() + 30000;
+    const std::string member =
+        comet_id + "|" + fencing_token + "|" + std::to_string(user_id);
+    const std::string field = comet_id + "|" + fencing_token;
     const CmdResult r = co_await PushEvalSha(
-        cur, LuaScript::RoomJoin, "2", RoomOnlineKey(room_id),
-        RoomNodesKey(room_id), std::move(member), std::move(comet_id));
+        cur, LuaScript::RoomJoin, "3", RoomOnlineKey(room_id),
+        RoomNodesKey(room_id), RoomExpiryKey(room_id), member, comet_id, field,
+        std::to_string(expire_at_ms));
     if (!r.ok) {
         LOG_WARN("room join atomic failed room={} user={}", room_id, user_id);
         co_return false;
@@ -2051,14 +2525,17 @@ co::Task<bool> RedisStore::RoomJoinAtomic(SeriesWork* cur, int64_t room_id,
 
 co::Task<bool> RedisStore::RoomLeaveAtomic(SeriesWork* cur, int64_t room_id,
                                            int64_t user_id,
-                                           std::string comet_id) {
-    if (room_id <= 0 || user_id <= 0 || comet_id.empty()) co_return false;
-    std::string member = comet_id + "|" + std::to_string(user_id);
-    std::string prefix = comet_id + "|";
+                                           std::string comet_id,
+                                           std::string fencing_token) {
+    if (room_id <= 0 || user_id <= 0 || comet_id.empty()) {
+        co_return false;
+    }
+    const std::string member =
+        comet_id + "|" + fencing_token + "|" + std::to_string(user_id);
+    const std::string field = comet_id + "|" + fencing_token;
     const CmdResult r = co_await PushEvalSha(
-        cur, LuaScript::RoomLeave, "2", RoomOnlineKey(room_id),
-        RoomNodesKey(room_id), std::move(member), std::move(prefix),
-        std::move(comet_id));
+        cur, LuaScript::RoomLeave, "3", RoomOnlineKey(room_id),
+        RoomNodesKey(room_id), RoomExpiryKey(room_id), member, comet_id, field);
     if (!r.ok) {
         LOG_WARN("room leave atomic failed room={} user={}", room_id, user_id);
         co_return false;
@@ -2066,30 +2543,76 @@ co::Task<bool> RedisStore::RoomLeaveAtomic(SeriesWork* cur, int64_t room_id,
     co_return true;
 }
 
+co::Task<std::optional<RedisStore::RoomPresenceRead>>
+RedisStore::ReadRoomPresenceClean(SeriesWork* cur, int64_t room_id,
+                                  int64_t now_ms) {
+    RoomPresenceRead out;
+    if (room_id <= 0) co_return out;
+    const CmdResult raw =
+        co_await PushCommand(cur, "SMEMBERS", RoomOnlineKey(room_id));
+    if (!raw.ok || !raw.reply.is_array()) co_return std::nullopt;
+    std::vector<std::string> comets;
+    for (size_t i = 0; i < raw.reply.size(); ++i) {
+        if (!raw.reply[i].is_string()) continue;
+        const std::string member = raw.reply[i].data().s;
+        const size_t bar = member.find('|');
+        if (bar == std::string::npos || bar == 0) continue;
+        comets.push_back(member.substr(0, bar));
+    }
+    std::sort(comets.begin(), comets.end());
+    comets.erase(std::unique(comets.begin(), comets.end()), comets.end());
+    std::vector<std::pair<std::string, std::string>> fences;
+    fences.reserve(comets.size());
+    for (const auto& comet : comets) {
+        const CmdResult fr =
+            co_await PushCommand(cur, "GET", FenceKey(comet));
+        if (!fr.ok) co_return std::nullopt;
+        std::string fence;
+        ParseFenceValue(fr.reply, &fence);
+        fences.emplace_back(comet, std::move(fence));
+    }
+    RedisArgv eval;
+    eval.cmd = "EVALSHA";
+    eval.params.push_back(std::string());
+    eval.params.push_back("3");
+    eval.params.push_back(RoomOnlineKey(room_id));
+    eval.params.push_back(RoomNodesKey(room_id));
+    eval.params.push_back(RoomExpiryKey(room_id));
+    eval.params.push_back(std::to_string(now_ms));
+    eval.params.push_back(std::to_string(fences.size()));
+    for (const auto& [comet, fence] : fences) {
+        eval.params.push_back(comet);
+        eval.params.push_back(fence);
+    }
+    const CmdResult r =
+        co_await EvalSha(cur, LuaScript::RoomReadClean, std::move(eval));
+    if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
+    if (r.reply.size() >= 1) out.count = ReplyInt(r.reply[0]);
+    for (size_t i = 1; i < r.reply.size(); ++i) {
+        if (!r.reply[i].is_string()) continue;
+        std::string c = r.reply[i].data().s;
+        if (!c.empty()) out.comets.push_back(std::move(c));
+    }
+    std::sort(out.comets.begin(), out.comets.end());
+    out.comets.erase(std::unique(out.comets.begin(), out.comets.end()),
+                     out.comets.end());
+    co_return out;
+}
+
 co::Task<std::optional<int64_t>> RedisStore::GetRoomOnlineCount(
     SeriesWork* cur, int64_t room_id) {
-    if (room_id <= 0) co_return std::nullopt;
-    const CmdResult r =
-        co_await PushCommand(cur, "SCARD", RoomOnlineKey(room_id));
-    if (!r.ok || !r.reply.is_integer()) co_return std::nullopt;
-    co_return r.reply.integer();
+    if (room_id <= 0) co_return int64_t{0};
+    auto read = co_await ReadRoomPresenceClean(cur, room_id, NowMsSystem());
+    if (!read) co_return std::nullopt;
+    co_return read->count;
 }
 
 co::Task<std::optional<std::vector<std::string>>> RedisStore::GetRoomNodes(
     SeriesWork* cur, int64_t room_id) {
     if (room_id <= 0) co_return std::vector<std::string>{};
-    const CmdResult r =
-        co_await PushCommand(cur, "SMEMBERS", RoomNodesKey(room_id));
-    if (!r.ok || !r.reply.is_array()) co_return std::nullopt;
-    std::vector<std::string> nodes;
-    nodes.reserve(r.reply.size());
-    for (size_t i = 0; i < r.reply.size(); ++i) {
-        if (r.reply[i].is_string()) {
-            std::string c = r.reply[i].data().s;
-            if (!c.empty()) nodes.push_back(std::move(c));
-        }
-    }
-    co_return nodes;
+    auto read = co_await ReadRoomPresenceClean(cur, room_id, NowMsSystem());
+    if (!read) co_return std::nullopt;
+    co_return read->comets;
 }
 
 co::Task<std::optional<std::string>> RedisStore::GetConnComet(
@@ -2099,7 +2622,7 @@ co::Task<std::optional<std::string>> RedisStore::GetConnComet(
                                              std::move(conn_id));
     if (!r.ok) co_return std::nullopt;
     if (!r.reply.is_string()) co_return std::string();
-    co_return r.reply.data().s;
+    co_return ValueComet(r.reply.data().s);
 }
 
 co::Task<bool> RedisStore::RecordRecallSeqs(SeriesWork* cur,

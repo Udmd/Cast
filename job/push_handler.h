@@ -1,12 +1,17 @@
 #pragma once
 
+#include <condition_variable>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "co_task.h"
 #include "comet_srpc_client.h"
 #include "config.h"
+#include "discovery/etcd_registry.h"
 #include "kafka_consumer.h"
 #include "redis_store.h"
 
@@ -35,6 +40,7 @@ class PushHandler {
     void Stop() {
         consumer_.Stop();
         broadcast_consumer_.Stop();
+        StopCometDiscovery();
     }
 
    private:
@@ -61,8 +67,24 @@ class PushHandler {
                                         const BroadcastTaskRequest* task,
                                         const ChatMessage* msg);
 
+    // etcd 动态发现：列出 {naming_prefix}/comets/ 并增量更新 comet_addrs_。
+    bool RefreshCometsFromEtcd();
+    void CometRefreshLoop();
+    void StopCometDiscovery();
+    std::map<std::string, std::string> SnapshotComets() const;
+    bool ResolveCometAddr(const std::string& comet_id,
+                          std::string* addr) const;
+
     Config cfg_;
     std::map<std::string, std::string> comet_addrs_;  // comet_id → host:port
+    mutable std::mutex comets_mu_;  // 保护 comet_addrs_
+    std::unique_ptr<discovery::EtcdClient> etcd_;
+    std::string naming_prefix_{discovery::kDefaultNamingPrefix};
+    int comet_refresh_ms_{5000};
+    std::thread comet_refresh_thread_;
+    std::mutex refresh_stop_mu_;
+    std::condition_variable refresh_stop_cv_;
+    bool refresh_stop_{false};
     RedisStore redis_;                                // 读 route:<uid>
     CometSrpcClient client_;
     KafkaConsumer consumer_;

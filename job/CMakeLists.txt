@@ -15,6 +15,7 @@ target_link_libraries(job_server
     zvcast_kafka
     zvcast_proto
     zvcast_redis
+    zvcast_discovery
     pthread
 )
 

@@ -15,6 +15,27 @@ struct Config {
     int listen_port{9000};               // 主监听端口（Comet=WS，Logic=RPC）
     int http_port{9001};                 // Logic HTTP；未配置则 listen_port+1
     std::string logic_grpc_target{"127.0.0.1:9100"};  // Comet 连 Logic 的地址
+    std::string rpc_protocol{"srpc"};  // Comet → Logic 协议（当前 srpc）
+
+    // ---- 服务发现（etcd v3 HTTP/JSON）----
+    // etcd_endpoints 为空时退回静态配置（Comet 读 logic_grpc_target，Job 读 comet_targets）。
+    std::string etcd_endpoints;          // 逗号分隔 host:port / http://host:port
+    std::string naming_prefix{"/zvcast"};
+    std::string advertise_host{"127.0.0.1"};  // 注册到 etcd 的对外可达地址
+    std::string instance_id;  // 进程唯一 owner；空 = 启动时自动生成
+    bool registry_strict{true};  // true=注册失败拒绝启动，运行期租约丢失退出
+    std::string logic_id{"logic-1"};  // Logic 注册到 {prefix}/logic/{logic_id}
+    int logic_refresh_ms{5000};  // Comet/Job 后台刷新发现列表间隔
+    int etcd_lease_ttl_sec{10};
+    int etcd_keepalive_ms{3000};
+    int etcd_request_timeout_ms{2000};
+
+    // ---- 在线租约 / 心跳（fencing + presence）----
+    int presence_lease_sec{30};       // route/room 路由租约
+    int presence_heartbeat_ms{10000}; // Comet 心跳周期
+    int presence_renew_batch{1024};   // Comet 每批 RenewPresence 连接数
+    int route_cache_ttl_ms{1000};     // 路由缓存 TTL，必须远小于租约
+    int room_cache_ttl_ms{1000};      // 房间节点缓存 TTL
 
     // ---- Kafka ----
     std::string kafka_brokers{"127.0.0.1:9092"};  // host:port,host:port
@@ -62,7 +83,6 @@ struct Config {
     // true=扩散模式（Logic 写 1 条扩散记录，Job 扇出到其余 Comet）；
     // false=兼容定向模式（Logic 读 room:{rid}:nodes 按 comet 逐台产记录）。
     bool room_fanout_broadcast{true};
-    int room_cache_ttl_ms{1000};      // 进程内 room nodes 缓存 TTL
 
     // ---- 会话序号号段 ----
     // 每次向 MySQL 预租的会话序号数量；Redis 丢失时最多跳过未用完的号段。

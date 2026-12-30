@@ -44,6 +44,24 @@ class LogicClient {
                                  std::function<void(int code)> cb) {
         if (cb) cb(0);
     }
+
+    // 启动期同步获取严格单调递增 fencing_token；成功回调 token>0。
+    virtual void AcquireCometFence(
+        const std::string& comet_id,
+        std::function<void(bool ok, int64_t fencing_token)> cb) {
+        (void)comet_id;
+        if (cb) cb(false, 0);
+    }
+    // 心跳续租：cb(ok, code)，code=0 成功，409=stale fencing，503=依赖失败。
+    virtual void RenewPresence(const RenewPresenceRequest& req,
+                               std::function<void(bool ok, int code)> cb) {
+        (void)req;
+        if (cb) cb(false, 503);
+    }
+    // 后续 RPC 自动携带的当前代次令牌。
+    virtual void SetFencingToken(const std::string& fencing_token) {
+        (void)fencing_token;
+    }
 };
 
 }  // namespace zvcast

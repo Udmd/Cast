@@ -72,8 +72,9 @@ message VerifyTokenRequest {
   string comet_id = 2;
   string conn_id = 3;
   reserved 4, 5;
-  // Comet 本地验签 ?ticket= 后复用本 RPC 上报在线登记路由：
-  // user_id 为验签得到的 uid，fencing_token 为 Comet 启动期 fencing 标识。
+  // fencing_token 为 Comet 启动时 AcquireCometFence 获取的世代令牌，
+  // Logic 一律先校验 fencing_token == fence:{comet_id}。
+  // Comet 本地验签 ?ticket= 后复用本 RPC 上报在线登记路由：user_id > 0。
   int64 user_id = 6;
   string fencing_token = 7;
 }
@@ -120,6 +121,7 @@ message ReportRoomJoinRequest {
   int64 room_id = 2;
   string comet_id = 3;
   string conn_id = 4;
+  string fencing_token = 5;
 }
 
 message ReportRoomJoinReply {
@@ -132,6 +134,41 @@ message ReportRoomLeaveRequest {
   int64 room_id = 2;
   string comet_id = 3;
   string conn_id = 4;
+  string fencing_token = 5;
+}
+
+// Comet 启动获取严格单调递增的 fencing_token（Redis INCR fence:{comet_id}）。
+message AcquireCometFenceRequest {
+  string comet_id = 1;
+}
+
+message AcquireCometFenceReply {
+  ErrorInfo error = 1;
+  int64 fencing_token = 2;
+}
+
+// 心跳续租：一批 (uid, conn_id) 与房间在线人数快照。
+message PresenceConn {
+  int64 user_id = 1;
+  string conn_id = 2;
+}
+
+message PresenceRoom {
+  int64 room_id = 1;
+  int64 online_count = 2;
+}
+
+message RenewPresenceRequest {
+  string comet_id = 1;
+  string fencing_token = 2;
+  repeated PresenceConn conns = 3;
+  repeated PresenceRoom rooms = 4;
+}
+
+message RenewPresenceReply {
+  ErrorInfo error = 1;
+  int64 renewed_conns = 2;
+  int64 renewed_rooms = 3;
 }
 
 service LogicService {
@@ -140,6 +177,8 @@ service LogicService {
   rpc UserOffline(UserOfflineRequest) returns (SimpleReply);
   rpc ReportRoomJoin(ReportRoomJoinRequest) returns (ReportRoomJoinReply);
   rpc ReportRoomLeave(ReportRoomLeaveRequest) returns (SimpleReply);
+  rpc AcquireCometFence(AcquireCometFenceRequest) returns (AcquireCometFenceReply);
+  rpc RenewPresence(RenewPresenceRequest) returns (RenewPresenceReply);
 }
 
 // ========== Kafka 载荷 / CometService（Job → Comet :9205）==========

@@ -20,10 +20,30 @@ int64_t NowMs() {
 }  // namespace
 
 bool PushHandler::Init() {
-    comet_addrs_ = ParseCometTargets(cfg_.comet_targets);
-    if (comet_addrs_.empty()) {
-        LOG_ERROR("[Push] comet_targets is empty, nothing to push to");
-        return false;
+    if (cfg_.etcd_endpoints.empty()) {
+        // 静态回退：单机无 etcd 时读 conf 的 comet_targets。
+        comet_addrs_ = ParseCometTargets(cfg_.comet_targets);
+        if (comet_addrs_.empty()) {
+            LOG_ERROR("[Push] comet_targets is empty, nothing to push to");
+            return false;
+        }
+    } else {
+        // etcd 发现：Comet 把 Push 地址注册到 {naming_prefix}/comets/<comet_id>。
+        naming_prefix_ = discovery::NormalizeNamingPrefix(cfg_.naming_prefix);
+        comet_refresh_ms_ =
+            cfg_.logic_refresh_ms > 0 ? cfg_.logic_refresh_ms : 5000;
+        etcd_ = std::make_unique<discovery::EtcdClient>(
+            cfg_.etcd_endpoints, cfg_.etcd_request_timeout_ms);
+        if (!etcd_->Valid()) {
+            LOG_ERROR("[Push] invalid etcd_endpoints '{}'",
+                      cfg_.etcd_endpoints);
+            return false;
+        }
+        if (!RefreshCometsFromEtcd()) {
+            LOG_ERROR("[Push] initial comet discovery failed etcd={}",
+                      etcd_->Endpoints());
+            if (cfg_.registry_strict) return false;
+        }
     }
 
     RedisStore::Options ro;
@@ -68,9 +88,94 @@ bool PushHandler::Init() {
         LOG_ERROR("[Push] broadcast Kafka consumer init failed");
         return false;
     }
+    if (etcd_) {
+        {
+            std::lock_guard<std::mutex> lock(refresh_stop_mu_);
+            refresh_stop_ = false;
+        }
+        comet_refresh_thread_ = std::thread([this]() { CometRefreshLoop(); });
+    }
     LOG_INFO("[Push] consumer ready group={} comets={} broadcast_topic={}",
-             group, comet_addrs_.size(), cfg_.kafka_broadcast_topic);
+             group, SnapshotComets().size(), cfg_.kafka_broadcast_topic);
     return true;
+}
+
+std::map<std::string, std::string> PushHandler::SnapshotComets() const {
+    std::lock_guard<std::mutex> lock(comets_mu_);
+    return comet_addrs_;
+}
+
+bool PushHandler::ResolveCometAddr(const std::string& comet_id,
+                                   std::string* addr) const {
+    if (!addr) return false;
+    std::lock_guard<std::mutex> lock(comets_mu_);
+    const auto it = comet_addrs_.find(comet_id);
+    if (it == comet_addrs_.end()) return false;
+    *addr = it->second;
+    return true;
+}
+
+bool PushHandler::RefreshCometsFromEtcd() {
+    if (!etcd_) return false;
+    const std::string prefix =
+        discovery::NamingServicePrefix(naming_prefix_, "comets");
+    std::vector<discovery::EtcdKv> kvs;
+    if (!etcd_->RangePrefix(prefix, &kvs)) return false;
+    std::map<std::string, std::string> next;
+    for (const auto& kv : kvs) {
+        if (kv.key.rfind(prefix, 0) != 0) continue;
+        const std::string id = kv.key.substr(prefix.size());
+        if (id.empty()) continue;
+        std::string owner;
+        std::string addr;
+        if (!discovery::DecodeInstanceValue(kv.value, &owner, &addr) ||
+            addr.empty() || addr.find(':') == std::string::npos) {
+            LOG_WARN("[Push] ignore invalid comet entry key={}", kv.key);
+            continue;
+        }
+        next[id] = addr;
+    }
+    int added = 0;
+    int removed = 0;
+    {
+        std::lock_guard<std::mutex> lock(comets_mu_);
+        if (next == comet_addrs_) return true;  // 目标未变：noop
+        for (const auto& [id, addr] : next) {
+            if (!comet_addrs_.count(id)) ++added;
+        }
+        for (const auto& [id, addr] : comet_addrs_) {
+            if (!next.count(id)) ++removed;
+        }
+        comet_addrs_.swap(next);
+    }
+    LOG_INFO("[Push] comet targets refreshed count={} added={} removed={}",
+             kvs.size(), added, removed);
+    return true;
+}
+
+void PushHandler::CometRefreshLoop() {
+    std::unique_lock<std::mutex> lock(refresh_stop_mu_);
+    while (!refresh_stop_) {
+        refresh_stop_cv_.wait_for(lock,
+                                  std::chrono::milliseconds(comet_refresh_ms_),
+                                  [this] { return refresh_stop_; });
+        if (refresh_stop_) break;
+        lock.unlock();
+        if (!RefreshCometsFromEtcd()) {
+            LOG_WARN("[Push] comet discovery refresh failed");
+        }
+        lock.lock();
+    }
+}
+
+void PushHandler::StopCometDiscovery() {
+    {
+        std::lock_guard<std::mutex> lock(refresh_stop_mu_);
+        refresh_stop_ = true;
+    }
+    refresh_stop_cv_.notify_all();
+    if (comet_refresh_thread_.joinable()) comet_refresh_thread_.join();
+    etcd_.reset();
 }
 
 // 同一 Kafka key（session_id）的一批：逐条按顺序推，保证同会话不乱序。
@@ -263,7 +368,8 @@ co::Task<void> PushHandler::ExpandRoomFanout(
         // 扩散模式：Registry::List 列出全部 Comet（当前为静态 comet_targets），
         // 跳过来源 Comet —— 源 Comet 已在 Logic ACK 后本机 PushToRoom。
         const std::string& src = record->src_comet_id();
-        for (const auto& [comet_id, addr] : comet_addrs_) {
+        const auto comets = SnapshotComets();
+        for (const auto& [comet_id, addr] : comets) {
             (void)addr;
             if (!src.empty() && comet_id == src) continue;
             targets.push_back(comet_id);
@@ -315,7 +421,8 @@ co::Task<void> PushHandler::HandleBroadcastBatch(
             content = frame.Dump();
         }
         msg.set_content_json(content);
-        for (const auto& [comet_id, addr] : comet_addrs_) {
+        const auto comets = SnapshotComets();
+        for (const auto& [comet_id, addr] : comets) {
             (void)addr;
             co_await PushBroadcastToComet(series, comet_id, &task, &msg);
         }
@@ -345,14 +452,14 @@ co::Task<void> PushHandler::PushBroadcastToComet(
 
 co::Task<bool> PushHandler::SendWithRetry(SeriesWork* series, std::string comet_id,
                                           const PushToCometRequest* req) {
-    const auto it = comet_addrs_.find(comet_id);
-    if (it == comet_addrs_.end()) {
-        LOG_ERROR("[Push] unknown comet_id={} (not in comet_targets)", comet_id);
+    std::string addr;
+    if (!ResolveCometAddr(comet_id, &addr)) {
+        LOG_ERROR("[Push] unknown comet_id={} (not in comet targets)", comet_id);
         co_return false;
     }
     for (int attempt = 1; attempt <= kSendAttempts; ++attempt) {
         const bool ok = co_await co::Await<bool>([&](auto cb) {
-            client_.Send(series, it->second, *req, std::move(cb));
+            client_.Send(series, addr, *req, std::move(cb));
         });
         if (ok) co_return true;
         LOG_WARN("[Push] PushToComet failed comet={} attempt={}/{}", comet_id,

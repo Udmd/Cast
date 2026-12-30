@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 #include "ip_utils.h"
@@ -81,8 +82,14 @@ struct WsServer::LoopSlot {
     std::atomic<us_listen_socket_t*> listen_socket{nullptr};
     std::shared_ptr<ReadyGate> gate;  // Start 等待各 loop listen 完成
     SingleRateLimiter handshake_limiter;  // 仅本 loop 线程访问，无锁
-    // 本 loop 上已鉴权连接；仅所属 loop 线程读写。
-    std::vector<ConnToken> local_conns;
+    // 本 loop 上已鉴权连接；仅所属 loop 线程读写（快照通过 defer 在本 loop 收集）。
+    struct LocalConn {
+        ConnToken token;
+        int64_t user_id{0};
+        std::string conn_id;
+    };
+    std::vector<LocalConn> local_conns;
+    std::unordered_map<ConnToken, size_t> local_pos;  // token → local_conns 下标
     // 跨线程投递的广播帧：PushToAll 仅 push 到各 loop 的队列并 defer 一次。
     std::mutex broadcast_mu;
     std::vector<std::shared_ptr<const std::string>> pending_broadcasts;
@@ -92,7 +99,8 @@ WsServer::WsServer() = default;
 
 WsServer::~WsServer() { Stop(); }
 
-bool WsServer::Start(const Config& cfg, LogicClient* logic, ConnRegistry* registry) {
+bool WsServer::Start(const Config& cfg, LogicClient* logic, ConnRegistry* registry,
+                     int64_t fencing_token) {
     if (cfg.ws_ticket_required && cfg.ws_ticket_secret.empty()) {
         LOG_ERROR(
             "Comet startup refused: ws_ticket_required=true requires non-empty "
@@ -103,9 +111,8 @@ bool WsServer::Start(const Config& cfg, LogicClient* logic, ConnRegistry* regist
     cfg_ = cfg;
     logic_ = logic;
     registry_ = registry;
-    boot_id_ = std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                  std::chrono::system_clock::now().time_since_epoch())
-                                  .count());
+    fencing_token_ = fencing_token;
+    fencing_token_str_ = std::to_string(fencing_token);
 
     const int n = ResolveLoopCount(cfg_.comet_ws_loops);
     handshake_spec_ = RateSpec{};
@@ -168,6 +175,76 @@ void WsServer::Stop() {
     JoinLoops();
 }
 
+void WsServer::LocalAddConn(LoopSlot* slot, ConnToken token, int64_t user_id,
+                            const std::string& conn_id) {
+    if (!slot || !token || user_id <= 0 || conn_id.empty()) return;
+    auto it = slot->local_pos.find(token);
+    if (it != slot->local_pos.end()) {
+        auto& entry = slot->local_conns[it->second];
+        entry.user_id = user_id;
+        entry.conn_id = conn_id;
+        return;
+    }
+    slot->local_pos.emplace(token, slot->local_conns.size());
+    slot->local_conns.push_back({token, user_id, conn_id});
+}
+
+void WsServer::LocalRemoveConn(LoopSlot* slot, ConnToken token) {
+    if (!slot || !token) return;
+    auto it = slot->local_pos.find(token);
+    if (it == slot->local_pos.end()) return;
+    const size_t idx = it->second;
+    const size_t last = slot->local_conns.size() - 1;
+    if (idx != last) {
+        slot->local_conns[idx] = std::move(slot->local_conns[last]);
+        slot->local_pos[slot->local_conns[idx].token] = idx;
+    }
+    slot->local_conns.pop_back();
+    slot->local_pos.erase(it);
+}
+
+std::vector<PresenceConnEntry> WsServer::SnapshotPresence() {
+    std::vector<PresenceConnEntry> out;
+    if (loops_.empty()) return out;
+    struct State {
+        std::mutex mu;
+        std::condition_variable cv;
+        size_t pending{0};
+        std::vector<PresenceConnEntry> conns;
+    };
+    auto state = std::make_shared<State>();
+    state->pending = loops_.size();
+    auto finish_one = [state]() {
+        std::lock_guard<std::mutex> lock(state->mu);
+        if (state->pending > 0 && --state->pending == 0) state->cv.notify_all();
+    };
+    for (auto& slot_ptr : loops_) {
+        LoopSlot* slot = slot_ptr.get();
+        auto* loop = slot ? slot->loop.load(std::memory_order_acquire) : nullptr;
+        if (!loop) {
+            finish_one();
+            continue;
+        }
+        loop->defer([slot, state, finish_one]() {
+            {
+                std::lock_guard<std::mutex> lock(state->mu);
+                for (const auto& c : slot->local_conns) {
+                    if (c.user_id > 0 && !c.conn_id.empty()) {
+                        state->conns.push_back({c.user_id, c.conn_id});
+                    }
+                }
+            }
+            finish_one();
+        });
+    }
+    {
+        std::unique_lock<std::mutex> lock(state->mu);
+        state->cv.wait(lock, [&] { return state->pending == 0; });
+        out = std::move(state->conns);
+    }
+    return out;
+}
+
 // 在所属 loop 上执行：open 回调。登记 token 后异步验 token，验完再 defer 回来挂表。
 void WsServer::HandleOpen(LoopSlot* slot, const std::shared_ptr<WsConnContext>& ctx) {
     const ConnToken conn_token = conn_table_.Register(ctx, ctx->loop_index);
@@ -182,11 +259,11 @@ void WsServer::HandleOpen(LoopSlot* slot, const std::shared_ptr<WsConnContext>& 
     // 仅异步调 ReportOnline 登记路由（不在 loop 上同步等 RPC）。
     if (ctx->user_id > 0) {
         registry_->AddConn(ctx->user_id, conn_token, ctx->loop_index);
-        if (slot) slot->local_conns.push_back(conn_token);
+        LocalAddConn(slot, conn_token, ctx->user_id, ctx->conn_id);
         const int64_t uid = ctx->user_id;
         const std::string conn_id = ctx->conn_id;
         logic_->ReportOnline(
-            uid, conn_id, boot_id_, [this, loop, conn_token, uid, conn_id](
+            uid, conn_id, fencing_token_str_, [this, loop, conn_token, uid, conn_id](
                                        bool ok) {
                 if (!ok) {
                     LOG_WARN("ReportOnline failed uid={} conn={}", uid, conn_id);
@@ -240,7 +317,7 @@ void WsServer::HandleOpen(LoopSlot* slot, const std::shared_ptr<WsConnContext>& 
         c->user_id = uid;
         c->pending_token.clear();
         registry_->AddConn(uid, c->token, c->loop_index);
-        if (slot) slot->local_conns.push_back(c->token);
+        LocalAddConn(slot, c->token, uid, c->conn_id);
     };
     hop->start(ctx->pending_token);
 }
@@ -255,9 +332,8 @@ void WsServer::HandleClose(const std::shared_ptr<WsConnContext>& ctx) {
     conn_table_.Unregister(conn_token);
     if (ctx->loop_index >= 0 &&
         static_cast<size_t>(ctx->loop_index) < loops_.size()) {
-        auto& local = loops_[static_cast<size_t>(ctx->loop_index)]->local_conns;
-        local.erase(std::remove(local.begin(), local.end(), conn_token),
-                    local.end());
+        LocalRemoveConn(loops_[static_cast<size_t>(ctx->loop_index)].get(),
+                        conn_token);
     }
     // 2. closed = true
     ctx->closed.store(true, std::memory_order_release);
@@ -393,7 +469,8 @@ void WsServer::DrainBroadcasts(LoopSlot* slot) {
         pending.swap(slot->pending_broadcasts);
     }
     if (pending.empty() || slot->local_conns.empty()) return;
-    for (ConnToken token : slot->local_conns) {
+    for (const auto& local : slot->local_conns) {
+        const ConnToken token = local.token;
         auto resolved = conn_table_.Resolve(token);
         if (!resolved || resolved.loop_index != slot->index) continue;
         auto ctx = std::static_pointer_cast<WsConnContext>(resolved.owner);
@@ -711,7 +788,7 @@ void WsServer::ThreadMain(LoopSlot* slot) {
                                                        : auth.pending_token;
                     }
                     data.ctx->conn_id = fmt::format(
-                        "{}:{}:{}", cfg_.comet_id, boot_id_,
+                        "{}:{}:{}", cfg_.comet_id, fencing_token_,
                         conn_id_counter_.fetch_add(1, std::memory_order_relaxed));
                     res->template upgrade<PerSocketData>(
                         std::move(data), req->getHeader("sec-websocket-key"),

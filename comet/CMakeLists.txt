@@ -17,6 +17,7 @@ target_link_libraries(comet_server
     zvcast_core
     zvcast_ticket
     zvcast_proto
+    zvcast_discovery
     SRPC::srpc
     uWebSockets::uWS
     pthread

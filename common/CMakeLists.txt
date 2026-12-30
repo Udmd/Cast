@@ -72,3 +72,16 @@ target_link_libraries(zvcast_http
   PRIVATE
     Threads::Threads
 )
+
+# 服务发现模块：etcd v3 HTTP/JSON 注册、租约续期与列表发现。
+add_library(zvcast_discovery
+  discovery/registry.cpp
+  discovery/etcd_registry.cpp
+)
+zvcast_common_includes(zvcast_discovery)
+target_link_libraries(zvcast_discovery
+  PUBLIC
+    zvcast_core
+  PRIVATE
+    Threads::Threads
+)

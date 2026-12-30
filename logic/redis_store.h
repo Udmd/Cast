@@ -104,7 +104,7 @@ struct RedisArgv {
 class RedisStore {
    public:
     using ScriptSha = ::zvcast::ScriptSha;
-    static constexpr size_t kLuaScriptCount = 20;
+    static constexpr size_t kLuaScriptCount = 24;
 
     // ---- 消息幂等状态机 ----
     // Claim 六态结果用 std::variant：第 0 个备选固定为 Error（默认构造安全）。
@@ -176,8 +176,19 @@ class RedisStore {
     // 无效 / 过期 / 出错都返回 0。
     co::Task<int64_t> GetUserIdByToken(SeriesWork* cur, std::string token);
 
-    co::Task<bool> AddRoute(SeriesWork* cur, int64_t user_id, std::string conn_id,
-                            std::string comet_id);
+    // ---- Fencing / presence ----
+    // INCR fence:{comet_id} 获取严格单调递增世代令牌；失败返回 0。
+    co::Task<int64_t> AcquireCometFence(SeriesWork* cur, std::string comet_id);
+    // 当前 fence:{comet_id}；0=不存在，nullopt=Redis 出错。
+    co::Task<std::optional<int64_t>> GetCometFence(SeriesWork* cur,
+                                                   std::string comet_id);
+
+    co::Task<bool> AddRoute(SeriesWork* cur, int64_t user_id,
+                            std::string conn_id, std::string comet_id,
+                            std::string fencing_token, int64_t expire_at_ms);
+    // 兼容旧签名（无 fencing：仅内部旧调用）。
+    co::Task<bool> AddRoute(SeriesWork* cur, int64_t user_id,
+                            std::string conn_id, std::string comet_id);
     co::Task<bool> RemoveRoute(SeriesWork* cur, int64_t user_id,
                                std::string conn_id);
     // 该用户所有连接所在的 Comet（已去重）。nullopt = Redis 出错。
@@ -373,18 +384,49 @@ class RedisStore {
                                     std::string client_msg_id,
                                     std::string owner);
 
-    // 聊天室在线索引：room:{<rid>}:online SET（comet|uid）+ room:{<rid>}:nodes SET。
-    // 原子 SADD/SREM 并维护 nodes：离开后该 Comet 在房间已无在线用户时自动摘除。
+    // 心跳续租条目。
+    struct PresenceRenewConn {
+        int64_t user_id{0};
+        std::string conn_id;
+    };
+    struct PresenceRenewRoom {
+        int64_t room_id{0};
+        int64_t online_count{0};
+    };
+    struct PresenceRenewResult {
+        int64_t renewed_conns{0};
+        int64_t renewed_rooms{0};
+    };
+    // 按单批 ≤256 刷新 route:{uid}:expiry（Cluster 下按 slot 分组）与
+    // room:{rid}:expiry 至 expire_at_ms。nullopt=Redis 出错。
+    co::Task<std::optional<PresenceRenewResult>> RenewPresence(
+        SeriesWork* cur, std::string comet_id, std::string fencing_token,
+        std::vector<PresenceRenewConn> conns,
+        std::vector<PresenceRenewRoom> rooms, int64_t now_ms,
+        int64_t expire_at_ms);
+
+    // 聊天室在线索引：room:{<rid>}:online SET（comet|fence|uid）+
+    // room:{<rid>}:nodes SET + room:{<rid>}:expiry HASH（comet|fence→expire_ms）。
     co::Task<bool> RoomJoinAtomic(SeriesWork* cur, int64_t room_id,
-                                  int64_t user_id, std::string comet_id);
+                                  int64_t user_id, std::string comet_id,
+                                  std::string fencing_token,
+                                  int64_t expire_at_ms);
     co::Task<bool> RoomLeaveAtomic(SeriesWork* cur, int64_t room_id,
-                                   int64_t user_id, std::string comet_id);
-    // 实时在线人数（SCARD）；nullopt = Redis 出错（HTTP 层必须 500，不得回退订阅人数）。
+                                   int64_t user_id, std::string comet_id,
+                                   std::string fencing_token);
+    // 实时在线人数（读取时惰性剔除过期/fence 不匹配项并修正人数）；
+    // nullopt = Redis 出错（HTTP 层必须 500，不得回退订阅人数）。
     co::Task<std::optional<int64_t>> GetRoomOnlineCount(SeriesWork* cur,
                                                         int64_t room_id);
-    // 当前承载该房间在线用户的 Comet 列表；nullopt = Redis 出错。
+    // 当前承载该房间在线用户的 Comet 列表（读取时同样惰性清理）；
+    // nullopt = Redis 出错。
     co::Task<std::optional<std::vector<std::string>>> GetRoomNodes(
         SeriesWork* cur, int64_t room_id);
+    // 兼容完整版命名。
+    co::Task<std::optional<std::vector<std::string>>> GetRoomComets(
+        SeriesWork* cur, int64_t room_id) {
+        return GetRoomNodes(cur, room_id);
+    }
     // HGET route:{uid}:conns conn_id → comet_id；nullopt = Redis 出错，
     // 空串 = 连接路由不存在/已失效（fencing 失败）。
     co::Task<std::optional<std::string>> GetConnComet(
@@ -411,6 +453,8 @@ class RedisStore {
     enum class LuaScript : size_t {
         RouteAdd = 0,
         RouteRemove,
+        RouteReadClean,
+        RouteRenew,
         SeqTryNext,
         SeqApplyLease,
         SeqReset,
@@ -429,6 +473,8 @@ class RedisStore {
         RecordRecall,
         RoomJoin,
         RoomLeave,
+        RoomRenew,
+        RoomReadClean,
     };
 
     // 一次 WFRedisTask 的原生 awaiter：协程帧局部变量；回调只捕获 [this]
@@ -485,6 +531,14 @@ class RedisStore {
                                 RedisArgv eval);
     co::Task<std::string> ReloadScript(SeriesWork* cur, const char* source);
     static const char* ScriptSource(LuaScript id);
+
+    // 读取房间在线状态并惰性清理；返回 {count, comets...}。nullopt=Redis 出错。
+    struct RoomPresenceRead {
+        int64_t count{0};
+        std::vector<std::string> comets;
+    };
+    co::Task<std::optional<RoomPresenceRead>> ReadRoomPresenceClean(
+        SeriesWork* cur, int64_t room_id, int64_t now_ms);
 
     // 其余接口的薄包装：变参折叠移动构造 RedisArgv，复用 Exec / EvalSha 核心。
     template <typename... S>

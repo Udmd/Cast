@@ -49,6 +49,19 @@ class LogicSrpcService::Impl : public LogicService::Service {
             handler_.ReportRoomLeave(ctx->get_series(), request, response));
     }
 
+    void AcquireCometFence(AcquireCometFenceRequest* request,
+                           AcquireCometFenceReply* response,
+                           srpc::RPCContext* ctx) override {
+        co::Spawn(
+            handler_.AcquireCometFence(ctx->get_series(), request, response));
+    }
+
+    void RenewPresence(RenewPresenceRequest* request,
+                       RenewPresenceReply* response,
+                       srpc::RPCContext* ctx) override {
+        co::Spawn(handler_.RenewPresence(ctx->get_series(), request, response));
+    }
+
     bool Start(const std::string& addr, int port) {
         InitWorkflowRuntime();
         server_ = std::make_unique<srpc::SRPCServer>();

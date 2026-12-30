@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "config.h"
+#include "presence_batch.h"
 #include "conn_registry.h"
 #include "conn_table.h"
 #include "rate_limit.h"
@@ -36,8 +37,15 @@ class WsServer {
     WsServer();
     ~WsServer();
 
-    bool Start(const Config& cfg, LogicClient* logic, ConnRegistry* registry);
+    // fencing_token 为启动前 AcquireCometFence 获取的严格单调递增代次令牌，
+    // 写入每条连接的 conn_id: {comet_id}:{fencing_token}:{seq}。
+    bool Start(const Config& cfg, LogicClient* logic, ConnRegistry* registry,
+               int64_t fencing_token = 0);
     void Stop();
+
+    // 心跳线程调用：向各 loop defer 收集本 loop 已鉴权连接 (uid, conn_id) 快照。
+    // 仅所属 loop 线程读 local_conns，不扫描全局 ConnTable / 不抢其分片锁。
+    std::vector<PresenceConnEntry> SnapshotPresence();
 
     // 任意线程可调（Job → Comet RPC 线程）。按 loop 分组后逐条 defer。
     void PushToUsers(const ChatMessage& msg, const std::vector<PushTarget>& targets,
@@ -78,6 +86,9 @@ class WsServer {
     void HandleChatroomLeave(ConnToken token, int64_t user_id,
                              const std::string& conn_id, int64_t room_id);
     void DrainBroadcasts(LoopSlot* slot);
+    void LocalAddConn(LoopSlot* slot, ConnToken token, int64_t user_id,
+                      const std::string& conn_id);
+    void LocalRemoveConn(LoopSlot* slot, ConnToken token);
     void SendText(ConnToken token, std::string payload);
     void SendTextMany(const std::vector<ConnRef>& targets,
                       std::shared_ptr<const std::string> payload,
@@ -90,7 +101,8 @@ class WsServer {
     std::atomic<bool> started_{false};     // Start 只成功一次
     std::atomic<bool> stopped_{false};     // Stop 可重入，后续调用只 join
     std::atomic<uint64_t> conn_id_counter_{0};  // 进程内 conn_id 序号
-    std::string boot_id_;                  // 进程启动时间，拼进 conn_id 防重启撞号
+    int64_t fencing_token_{0};             // 本次启动代次令牌
+    std::string fencing_token_str_;        // 写入 conn_id / Logic 校验
     ConnTable conn_table_;                 // token → weak ctx + loop_index
     std::vector<std::unique_ptr<LoopSlot>> loops_;  // 一条 loop 一条 pthread
     RateSpec handshake_spec_;              // 每 loop 分摊后的握手限速

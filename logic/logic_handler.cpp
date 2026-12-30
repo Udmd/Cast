@@ -96,6 +96,11 @@ LogicHandler::LogicHandler(RedisStore* redis, KafkaProducer* producer,
       seq_lease_batch_(cfg.seq_lease_batch > 0 ? cfg.seq_lease_batch : 100),
       room_fanout_broadcast_(cfg.room_fanout_broadcast),
       room_cache_ttl_ms_(cfg.room_cache_ttl_ms > 0 ? cfg.room_cache_ttl_ms : 0),
+      presence_lease_ms_(static_cast<int64_t>(
+                             cfg.presence_lease_sec > 0
+                                 ? cfg.presence_lease_sec
+                                 : 30) *
+                         1000),
       admin_user_ids_(ParseAdminIds(cfg.admin_user_ids)),
       comet_addrs_(ParseCometTargets(cfg.comet_targets)) {
     // 单机默认部署兼容：logic.conf 没写 comet_targets 时也能把 typing 推到本机 comet-1。
@@ -125,9 +130,38 @@ UpstreamSendFlow::Deps LogicHandler::MakeSendDeps() {
     return deps;
 }
 
+co::Task<int> LogicHandler::CheckCometFence(SeriesWork* series,
+                                            const std::string& comet_id,
+                                            const std::string& fencing_token) {
+    if (comet_id.empty() || fencing_token.empty()) co_return 409;
+    if (fencing_token.size() > 19) co_return 409;
+    int64_t token = 0;
+    constexpr int64_t kInt64Max = 9223372036854775807LL;
+    for (char c : fencing_token) {
+        if (c < '0' || c > '9') co_return 409;
+        const int64_t digit = c - '0';
+        if (token > (kInt64Max - digit) / 10) co_return 409;
+        token = token * 10 + digit;
+    }
+    if (token <= 0) co_return 409;
+    auto cur = co_await redis_->GetCometFence(series, comet_id);
+    if (!cur) co_return 503;
+    if (*cur <= 0 || *cur != token) co_return 409;
+    co_return 0;
+}
+
 co::Task<void> LogicHandler::VerifyToken(SeriesWork* series,
                                          const VerifyTokenRequest* req,
                                          VerifyTokenReply* resp) {
+    const int fence_code =
+        co_await CheckCometFence(series, req->comet_id(),
+                                 req->fencing_token());
+    if (fence_code != 0) {
+        SetError(resp->mutable_error(), fence_code,
+                 fence_code == 409 ? "stale comet fencing token"
+                                   : "fence check failed");
+        co_return;
+    }
     int64_t uid = 0;
     if (!req->fencing_token().empty() && req->user_id() > 0) {
         // Comet 已本地验签短票；复用本 RPC 上报在线登记路由。
@@ -139,8 +173,9 @@ co::Task<void> LogicHandler::VerifyToken(SeriesWork* series,
             co_return;
         }
     }
-    const bool routed =
-        co_await redis_->AddRoute(series, uid, req->conn_id(), req->comet_id());
+    const bool routed = co_await redis_->AddRoute(
+        series, uid, req->conn_id(), req->comet_id(), req->fencing_token(),
+        NowMs() + presence_lease_ms_);
     if (!routed) {
         SetError(resp->mutable_error(), 503, "write route failed");
         co_return;
@@ -703,7 +738,17 @@ co::Task<void> LogicHandler::ReportRoomJoin(SeriesWork* series,
         SetError(resp->mutable_error(), 400, "invalid user_id or room_id");
         co_return;
     }
-    // 1. fencing 校验：conn_id 必须仍指向该来源 Comet 的在线路由。
+    // 1. fencing 校验：一律先校验代次令牌。
+    const int fence_code =
+        co_await CheckCometFence(series, req->comet_id(),
+                                 req->fencing_token());
+    if (fence_code != 0) {
+        SetError(resp->mutable_error(), fence_code,
+                 fence_code == 409 ? "stale comet fencing token"
+                                   : "fence check failed");
+        co_return;
+    }
+    // 2. conn_id 必须仍指向该来源 Comet 的在线路由。
     if (!req->conn_id().empty()) {
         const auto mapped = co_await redis_->GetConnComet(
             series, uid.value(), req->conn_id());
@@ -712,11 +757,12 @@ co::Task<void> LogicHandler::ReportRoomJoin(SeriesWork* series,
             co_return;
         }
         if (mapped->empty() || *mapped != req->comet_id()) {
-            SetError(resp->mutable_error(), 409, "stale comet fencing");
+            SetError(resp->mutable_error(), 409,
+                     "stale comet fencing token");
             co_return;
         }
     }
-    // 2. 查 room_member 资格（HTTP /api/chatroom/join 写，unsubscribe 删）。
+    // 3. 查 room_member 资格（HTTP /api/chatroom/join 写，unsubscribe 删）。
     if (!rooms_) {
         SetError(resp->mutable_error(), 503, "room store unavailable");
         co_return;
@@ -734,9 +780,10 @@ co::Task<void> LogicHandler::ReportRoomJoin(SeriesWork* series,
         SetError(resp->mutable_error(), 403, "not a room subscriber");
         co_return;
     }
-    // 3. Redis 原子更新在线计数与房间节点。
+    // 4. Redis 原子更新在线计数、房间节点与租约。
     const bool joined = co_await redis_->RoomJoinAtomic(
-        series, room_id, uid.value(), req->comet_id());
+        series, room_id, uid.value(), req->comet_id(),
+        req->fencing_token(), NowMs() + presence_lease_ms_);
     if (!joined) {
         SetError(resp->mutable_error(), 503, "room join failed");
         co_return;
@@ -755,12 +802,78 @@ co::Task<void> LogicHandler::ReportRoomLeave(SeriesWork* series,
         SetError(resp->mutable_error(), 400, "invalid user_id or room_id");
         co_return;
     }
+    const int fence_code =
+        co_await CheckCometFence(series, req->comet_id(),
+                                 req->fencing_token());
+    if (fence_code != 0) {
+        SetError(resp->mutable_error(), fence_code,
+                 fence_code == 409 ? "stale comet fencing token"
+                                   : "fence check failed");
+        co_return;
+    }
     const bool left = co_await redis_->RoomLeaveAtomic(
-        series, room_id, uid.value(), req->comet_id());
+        series, room_id, uid.value(), req->comet_id(), req->fencing_token());
     if (!left) {
         SetError(resp->mutable_error(), 503, "room leave failed");
         co_return;
     }
+    SetError(resp->mutable_error(), 0, "ok");
+}
+
+co::Task<void> LogicHandler::AcquireCometFence(
+    SeriesWork* series, const AcquireCometFenceRequest* req,
+    AcquireCometFenceReply* resp) {
+    if (req->comet_id().empty()) {
+        SetError(resp->mutable_error(), 400, "comet_id is required");
+        co_return;
+    }
+    const int64_t fence =
+        co_await redis_->AcquireCometFence(series, req->comet_id());
+    if (fence <= 0) {
+        SetError(resp->mutable_error(), 503, "acquire comet fence failed");
+        co_return;
+    }
+    resp->set_fencing_token(fence);
+    SetError(resp->mutable_error(), 0, "ok");
+}
+
+co::Task<void> LogicHandler::RenewPresence(SeriesWork* series,
+                                           const RenewPresenceRequest* req,
+                                           RenewPresenceReply* resp) {
+    const int fence_code =
+        co_await CheckCometFence(series, req->comet_id(),
+                                 req->fencing_token());
+    if (fence_code != 0) {
+        SetError(resp->mutable_error(), fence_code,
+                 fence_code == 409 ? "stale comet fencing token"
+                                   : "fence check failed");
+        co_return;
+    }
+    std::vector<RedisStore::PresenceRenewConn> conns;
+    conns.reserve(static_cast<size_t>(req->conns_size()));
+    for (const auto& c : req->conns()) {
+        if (c.user_id() > 0 && !c.conn_id().empty()) {
+            conns.push_back({c.user_id(), c.conn_id()});
+        }
+    }
+    std::vector<RedisStore::PresenceRenewRoom> rooms;
+    rooms.reserve(static_cast<size_t>(req->rooms_size()));
+    for (const auto& r : req->rooms()) {
+        if (r.room_id() > 0) {
+            rooms.push_back({r.room_id(), r.online_count()});
+        }
+    }
+    const int64_t now_ms = NowMs();
+    const int64_t expire_at_ms = now_ms + presence_lease_ms_;
+    auto result = co_await redis_->RenewPresence(
+        series, req->comet_id(), req->fencing_token(), std::move(conns),
+        std::move(rooms), now_ms, expire_at_ms);
+    if (!result) {
+        SetError(resp->mutable_error(), 503, "renew presence failed");
+        co_return;
+    }
+    resp->set_renewed_conns(result->renewed_conns);
+    resp->set_renewed_rooms(result->renewed_rooms);
     SetError(resp->mutable_error(), 0, "ok");
 }
 
