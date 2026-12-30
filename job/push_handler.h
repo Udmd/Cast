@@ -13,6 +13,8 @@
 namespace zvcast {
 
 class PushToCometRequest;
+class BroadcastTaskRequest;
+class ChatMessage;
 
 // Push 消费组 `{kafka_consumer_group}_push`，topic push_to_comet。
 // 每条记录：按 targets 查 route:<uid> 得到对端所在 Comet，逐台调 PushToComet。
@@ -26,8 +28,14 @@ class PushHandler {
     ~PushHandler() { Stop(); }
 
     bool Init();
-    void Start() { consumer_.Start(); }
-    void Stop() { consumer_.Stop(); }
+    void Start() {
+        consumer_.Start();
+        broadcast_consumer_.Start();
+    }
+    void Stop() {
+        consumer_.Stop();
+        broadcast_consumer_.Stop();
+    }
 
    private:
     static constexpr int kSendAttempts = 3;
@@ -44,12 +52,21 @@ class PushHandler {
                                          const PushToCometRequest* record);
     co::Task<bool> SendWithRetry(SeriesWork* series, std::string comet_id,
                                  const PushToCometRequest* req);
+    // 广播第三路：独立消费 broadcast_task，把广播发到 Registry 列出的全部 Comet。
+    co::Task<void> HandleBroadcastBatch(SeriesWork* series,
+                                        std::vector<std::string> values,
+                                        KafkaConsumer::Done done);
+    co::Task<void> PushBroadcastToComet(SeriesWork* series,
+                                        std::string comet_id,
+                                        const BroadcastTaskRequest* task,
+                                        const ChatMessage* msg);
 
     Config cfg_;
     std::map<std::string, std::string> comet_addrs_;  // comet_id → host:port
     RedisStore redis_;                                // 读 route:<uid>
     CometSrpcClient client_;
     KafkaConsumer consumer_;
+    KafkaConsumer broadcast_consumer_;  // 独立消费组，topic broadcast_task
 };
 
 // 兼容完整版命名（任务/文档中提到的 PushHandlerSrpc）。

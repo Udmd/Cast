@@ -81,6 +81,11 @@ struct WsServer::LoopSlot {
     std::atomic<us_listen_socket_t*> listen_socket{nullptr};
     std::shared_ptr<ReadyGate> gate;  // Start 等待各 loop listen 完成
     SingleRateLimiter handshake_limiter;  // 仅本 loop 线程访问，无锁
+    // 本 loop 上已鉴权连接；仅所属 loop 线程读写。
+    std::vector<ConnToken> local_conns;
+    // 跨线程投递的广播帧：PushToAll 仅 push 到各 loop 的队列并 defer 一次。
+    std::mutex broadcast_mu;
+    std::vector<std::shared_ptr<const std::string>> pending_broadcasts;
 };
 
 WsServer::WsServer() = default;
@@ -183,11 +188,13 @@ void WsServer::HandleOpen(LoopSlot* slot, const std::shared_ptr<WsConnContext>& 
             c->ws->end(4001, "unauthorized");
         }
     };
-    hop->on_attach = [this](const TokenOpenCtx::Owner& owner, int64_t uid) {
+    hop->on_attach = [this, slot](const TokenOpenCtx::Owner& owner,
+                                  int64_t uid) {
         auto c = std::static_pointer_cast<WsConnContext>(owner);
         c->user_id = uid;
         c->pending_token.clear();
         registry_->AddConn(uid, c->token, c->loop_index);
+        if (slot) slot->local_conns.push_back(c->token);
     };
     hop->start(ctx->pending_token);
 }
@@ -198,8 +205,14 @@ void WsServer::HandleClose(const std::shared_ptr<WsConnContext>& ctx) {
     const int64_t user_id = ctx->user_id;
     // close 顺序是不变量，不要调：路上的 defer / RPC 回调再 Resolve
     // 只能看到失效 token。
-    // 1. Unregister(token)
+    // 1. Unregister(token)，并从所属 loop 的已鉴权连接表摘除。
     conn_table_.Unregister(conn_token);
+    if (ctx->loop_index >= 0 &&
+        static_cast<size_t>(ctx->loop_index) < loops_.size()) {
+        auto& local = loops_[static_cast<size_t>(ctx->loop_index)]->local_conns;
+        local.erase(std::remove(local.begin(), local.end(), conn_token),
+                    local.end());
+    }
     // 2. closed = true
     ctx->closed.store(true, std::memory_order_release);
     // 3. ws = nullptr，别的线程不得再碰
@@ -307,6 +320,45 @@ void WsServer::PushToRoom(int64_t room_id, const ChatMessage& msg,
     if (refs.empty()) return;
     SendTextMany(refs,
                  std::make_shared<const std::string>(PayloadFor(msg)));
+}
+
+void WsServer::PushToAll(const ChatMessage& msg) {
+    if (loops_.empty()) return;
+    auto payload = std::make_shared<const std::string>(PayloadFor(msg));
+    for (auto& slot_ptr : loops_) {
+        LoopSlot* slot = slot_ptr.get();
+        if (!slot) continue;
+        {
+            std::lock_guard<std::mutex> lock(slot->broadcast_mu);
+            slot->pending_broadcasts.push_back(payload);
+        }
+        auto* loop = slot->loop.load(std::memory_order_acquire);
+        if (!loop) continue;
+        loop->defer([this, slot]() { DrainBroadcasts(slot); });
+    }
+}
+
+// 所属 loop 上执行：取出 pending_broadcasts，遍历本 loop 已鉴权连接直接下发。
+void WsServer::DrainBroadcasts(LoopSlot* slot) {
+    if (!slot) return;
+    std::vector<std::shared_ptr<const std::string>> pending;
+    {
+        std::lock_guard<std::mutex> lock(slot->broadcast_mu);
+        pending.swap(slot->pending_broadcasts);
+    }
+    if (pending.empty() || slot->local_conns.empty()) return;
+    for (ConnToken token : slot->local_conns) {
+        auto resolved = conn_table_.Resolve(token);
+        if (!resolved || resolved.loop_index != slot->index) continue;
+        auto ctx = std::static_pointer_cast<WsConnContext>(resolved.owner);
+        if (ctx->user_id <= 0 || ctx->closed.load(std::memory_order_acquire) ||
+            !ctx->ws) {
+            continue;
+        }
+        for (const auto& payload : pending) {
+            if (payload) ctx->ws->send(*payload, uWS::OpCode::TEXT);
+        }
+    }
 }
 
 void WsServer::PushReadSync(int64_t user_id, const std::string& session_id,

@@ -63,6 +63,28 @@ static int ParseIntOr(const std::string& key, const std::string& value,
     }
 }
 
+static int64_t ParseInt64Or(const std::string& key, const std::string& value,
+                           int64_t default_value) {
+    try {
+        size_t idx = 0;
+        long long result = std::stoll(value, &idx);
+        if (idx != value.size()) {
+            LOG_WARN(
+                "LoadConfig: invalid integer for key '{}', value='{}', fallback "
+                "to default {}",
+                key, value, default_value);
+            return default_value;
+        }
+        return static_cast<int64_t>(result);
+    } catch (const std::exception&) {
+        LOG_WARN(
+            "LoadConfig: invalid integer for key '{}', value='{}', fallback to "
+            "default {}",
+            key, value, default_value);
+        return default_value;
+    }
+}
+
 static bool ParseBoolOr(const std::string& key, const std::string& value,
                         bool default_value) {
     std::string v(value);
@@ -118,6 +140,8 @@ Config LoadConfig(const std::string& path) {
             cfg.kafka_brokers = value;
         else if (key == "kafka_push_topic")
             cfg.kafka_push_topic = value;
+        else if (key == "kafka_broadcast_topic")
+            cfg.kafka_broadcast_topic = value;
         else if (key == "kafka_consumer_group")
             cfg.kafka_consumer_group = value;
         else if (key == "kafka_compression")
@@ -186,6 +210,12 @@ Config LoadConfig(const std::string& path) {
             cfg.admin_user_ids = value;
         else if (key == "admin_accounts")
             cfg.admin_accounts = value;
+        else if (key == "admin_account")
+            cfg.admin_account = value;
+        else if (key == "admin_password_hash")
+            cfg.admin_password_hash = value;
+        else if (key == "admin_user_id")
+            cfg.admin_user_id = ParseInt64Or(key, value, cfg.admin_user_id);
         else if (key == "sync_max_messages")
             cfg.sync_max_messages = as_int(cfg.sync_max_messages);
         else if (key == "hot_window_max_messages")

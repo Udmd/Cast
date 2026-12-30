@@ -39,6 +39,9 @@ fi
 WEB_DEMO_PORT=9001
 WEB_DIST="$PROJECT_ROOT/web/dist"
 KAFKA_TOPICS=(${KAFKA_TOPIC:-push_to_comet})
+if [[ " ${KAFKA_TOPICS[*]} " != *" broadcast_task "* ]]; then
+    KAFKA_TOPICS+=(broadcast_task)
+fi
 
 log_info()  { echo -e "${GREEN}[INFO]${NC} $1"; }
 log_warn()  { echo -e "${YELLOW}[WARN]${NC} $1"; }

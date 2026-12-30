@@ -32,6 +32,36 @@ inline std::string InsertMember(int64_t room_id, int64_t user_id) {
         room_id, user_id);
 }
 
+// 管理员创建聊天室：同一事务内用 LAST_INSERT_ID() 引用刚插入的 room.id，
+// 将 owner 以 role=2 写入 room_member。
+inline std::string InsertOwnerMemberByLastInsertId(int64_t user_id, int role) {
+    return fmt::format(
+        "INSERT INTO room_member(room_id, user_id, role) "
+        "VALUES (LAST_INSERT_ID(), {}, {}) "
+        "ON DUPLICATE KEY UPDATE role=VALUES(role)",
+        user_id, role);
+}
+
+inline std::string InsertMemberWithRole(int64_t room_id, int64_t user_id,
+                                        int role) {
+    return fmt::format(
+        "INSERT INTO room_member(room_id, user_id, role) VALUES ({}, {}, {}) "
+        "ON DUPLICATE KEY UPDATE role=VALUES(role)",
+        room_id, user_id, role);
+}
+
+inline std::string ListRooms(int64_t offset, int limit) {
+    return fmt::format(
+        "SELECT id, name, description, owner_id, max_members, "
+        "UNIX_TIMESTAMP(created_at) FROM room ORDER BY id ASC "
+        "LIMIT {} OFFSET {}",
+        limit, offset);
+}
+
+inline std::string CountRooms() {
+    return "SELECT COUNT(*) FROM room";
+}
+
 inline std::string DeleteMember(int64_t room_id, int64_t user_id) {
     return fmt::format(
         "DELETE FROM room_member WHERE room_id={} AND user_id={}",

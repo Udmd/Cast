@@ -14,6 +14,7 @@ inline MsgType MsgTypeFromString(const std::string& s) {
     if (s == "text") return MSG_TYPE_TEXT;
     if (s == "system") return MSG_TYPE_SYSTEM;
     if (s == "recall") return MSG_TYPE_RECALL;
+    if (s == "broadcast") return MSG_TYPE_BROADCAST;
     return MSG_TYPE_UNSPECIFIED;
 }
 
@@ -25,6 +26,8 @@ inline const char* MsgTypeToString(MsgType v) {
             return "system";
         case MSG_TYPE_RECALL:
             return "recall";
+        case MSG_TYPE_BROADCAST:
+            return "broadcast";
         default:
             return "";
     }

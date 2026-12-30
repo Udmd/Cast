@@ -46,6 +46,10 @@ class CometPushService::Impl : public CometService::Service {
             // 聊天室：本机房间在线索引扇出（源 Comet 本机 fanout 与 Job 扩散同路径）。
             ws_->PushToRoom(request->room_id(), request->message(),
                             request->src_comet_id(), request->src_conn_id());
+        } else if (request->targets_size() == 0 && request->room_id() <= 0 &&
+                   request->message().session_id() == "broadcast") {
+            // 全站广播：无 targets、无 room，session_id 固定为 broadcast。
+            ws_->PushToAll(request->message());
         } else {
             std::vector<PushTarget> targets;
             targets.reserve(request->targets_size());

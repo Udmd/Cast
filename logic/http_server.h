@@ -44,6 +44,7 @@ class HttpApiServer {
         GroupDao* groups{nullptr};
         GroupCache* group_cache{nullptr};
         RoomDao* rooms{nullptr};
+        KafkaProducer* broadcast_producer{nullptr};  // 广播第三路 broadcast_task
     };
 
     HttpApiServer(uint16_t port, Deps deps, const Config& config);
@@ -82,9 +83,15 @@ class HttpApiServer {
     co::Task<void> handleChatroomOnlineCount(RequestContextPtr ctx);
     // HTTP 发消息：与 WS SendUpstreamMessage 共用 UpstreamSendFlow。
     co::Task<void> handleMessageSend(RequestContextPtr ctx);
+    // 管理端：管理员建聊天室 / 房间列表 / 广播。
+    co::Task<void> handleAdminChatroomCreate(RequestContextPtr ctx);
+    co::Task<void> handleAdminChatroomList(RequestContextPtr ctx);
+    co::Task<void> handleAdminBroadcast(RequestContextPtr ctx);
 
     // 从 Authorization: Bearer <token> 取 token 查 Redis。失败已回 401，返回 0。
     co::Task<int64_t> Authenticate(RequestContextPtr ctx);
+    // 管理员鉴权：必须为 admin_user_id；失败已回 401/403，返回 0。
+    co::Task<int64_t> RequireAdmin(RequestContextPtr ctx);
     // 单聊 session_id 必须包含本人（防越权读别人的会话）。失败已回错，返回 false。
     bool CheckSessionAccess(const RequestContextPtr& ctx, int64_t user_id,
                             const std::string& session_id);
@@ -133,6 +140,10 @@ class HttpApiServer {
     int login_lock_seconds_{300};
     std::set<int64_t> admin_ids_;
     std::set<std::string> admin_accounts_;
+    std::string admin_account_{"admin"};
+    std::string admin_password_hash_{"0192023a7bbd73250516f069df18b500"};
+    int64_t admin_user_id_{900000001};
+    bool room_fanout_broadcast_{true};
     ::zvcast::net::HttpServerLite server_;  // workflow HTTP 监听
 };
 

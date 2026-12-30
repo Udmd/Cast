@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -47,6 +48,9 @@ class WsServer {
     void PushToRoom(int64_t room_id, const ChatMessage& msg,
                     const std::string& src_comet_id,
                     const std::string& src_conn_id);
+    // 全站广播：RPC 线程只按 loop 投递 pending_broadcasts（O(loop)），
+    // 真正遍历各 loop 的 local_conns 并在所属 loop 下发。
+    void PushToAll(const ChatMessage& msg);
 
     // read_sync 帧推给用户在本机的全部连接。
     void PushReadSync(int64_t user_id, const std::string& session_id,
@@ -72,6 +76,7 @@ class WsServer {
                             const std::string& client_msg_id);
     void HandleChatroomLeave(ConnToken token, int64_t user_id,
                              const std::string& conn_id, int64_t room_id);
+    void DrainBroadcasts(LoopSlot* slot);
     void SendText(ConnToken token, std::string payload);
     void SendTextMany(const std::vector<ConnRef>& targets,
                       std::shared_ptr<const std::string> payload,

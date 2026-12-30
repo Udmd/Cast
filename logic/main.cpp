@@ -101,6 +101,13 @@ int RunLogic(const Config& cfg) {
         return 1;
     }
 
+    KafkaProducer broadcast_producer;
+    if (!broadcast_producer.Init(cfg.kafka_brokers, cfg.kafka_broadcast_topic,
+                                 cfg.kafka_compression)) {
+        LOG_ERROR("Failed to initialize Kafka broadcast producer");
+        return 1;
+    }
+
     RedisStore redis;
     RedisStore::Options ro;
     ro.host = cfg.redis_host;
@@ -137,7 +144,7 @@ int RunLogic(const Config& cfg) {
     HttpApiServer http(
         static_cast<uint16_t>(cfg.http_port),
         {&redis, &user_dao, &session_dao, &message_dao, &state_dao, &producer,
-         &group_dao, &group_cache, &room_dao},
+         &group_dao, &group_cache, &room_dao, &broadcast_producer},
         cfg);
     InstallSignalHandler();
     if (!http.start()) {

@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS `room` (
 CREATE TABLE IF NOT EXISTS `room_member` (
   `room_id` BIGINT NOT NULL,
   `user_id` BIGINT NOT NULL,
+  `role` TINYINT NOT NULL DEFAULT 0,       -- 0=member, 2=owner(管理员建房)
   `joined_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`room_id`, `user_id`),
   KEY `idx_user` (`user_id`, `room_id`)

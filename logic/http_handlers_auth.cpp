@@ -58,6 +58,10 @@ co::Task<void> HttpApiServer::handleRegister(RequestContextPtr ctx) {
         finish_error(ctx, 400, "account/password are required");
         co_return;
     }
+    if (LowerAscii(account) == LowerAscii(admin_account_)) {
+        finish_error(ctx, 409, "account already exists");
+        co_return;
+    }
     if (name.empty()) name = account;
 
     SeriesWork* series = request_series(ctx);
@@ -135,6 +139,27 @@ co::Task<void> HttpApiServer::handleLogin(RequestContextPtr ctx) {
                 ctx, *lock_ms, "too many login failures, try again later");
             co_return;
         }
+    }
+
+    // 管理员账号走配置校验，直接签发 Redis token，不查询也不写入 user 表。
+    if (LowerAscii(account) == LowerAscii(admin_account_)) {
+        const bool admin_ok =
+            LowerAscii(password) == LowerAscii(admin_password_hash_);
+        if (!admin_ok) {
+            if (lock_enabled) {
+                co_await deps_.redis->RecordLoginFailure(
+                    series, account_key, ip, login_fail_max_,
+                    login_lock_seconds_, NowMs());
+            }
+            finish_error(ctx, 401, "invalid account or password");
+            co_return;
+        }
+        if (lock_enabled) {
+            co_await deps_.redis->ResetLoginFailures(series, account_key, ip);
+        }
+        const int64_t admin_uid = admin_user_id_ > 0 ? admin_user_id_ : 900000001;
+        co_await IssueToken(ctx, admin_uid, "Admin", admin_account_);
+        co_return;
     }
 
     auto [found, user, err] =

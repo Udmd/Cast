@@ -1,12 +1,23 @@
 #include "push_handler.h"
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 
+#include "json_util.h"
 #include "logging.h"
 #include "zvcast.pb.h"
 
 namespace zvcast {
+namespace {
+
+int64_t NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+}  // namespace
 
 bool PushHandler::Init() {
     comet_addrs_ = ParseCometTargets(cfg_.comet_targets);
@@ -38,7 +49,27 @@ bool PushHandler::Init() {
         LOG_ERROR("[Push] Kafka consumer init failed");
         return false;
     }
-    LOG_INFO("[Push] consumer ready group={} comets={}", group, comet_addrs_.size());
+    if (cfg_.kafka_broadcast_topic.empty()) {
+        LOG_ERROR("[Push] kafka_broadcast_topic is empty");
+        return false;
+    }
+    KafkaConsumer::Options bopts;
+    bopts.max_batch = static_cast<size_t>(std::max(1, cfg_.job_max_batch));
+    const std::string bgroup =
+        fmt::format("{}_broadcast", cfg_.kafka_consumer_group);
+    if (!broadcast_consumer_.Init(
+            cfg_.kafka_brokers, bgroup, cfg_.kafka_broadcast_topic,
+            [this](const std::string& /*key*/,
+                   const std::vector<std::string>& vs, SeriesWork* cur,
+                   KafkaConsumer::Done done) {
+                co::Spawn(HandleBroadcastBatch(cur, vs, std::move(done)));
+            },
+            bopts)) {
+        LOG_ERROR("[Push] broadcast Kafka consumer init failed");
+        return false;
+    }
+    LOG_INFO("[Push] consumer ready group={} comets={} broadcast_topic={}",
+             group, comet_addrs_.size(), cfg_.kafka_broadcast_topic);
     return true;
 }
 
@@ -251,6 +282,64 @@ co::Task<void> PushHandler::ExpandRoomFanout(
     if (!fanout_ok) {
         LOG_ERROR("[Push] ExpandRoomFanout failed room={} msg={}",
                   record->room_id(), record->message().msg_id());
+    }
+}
+
+co::Task<void> PushHandler::HandleBroadcastBatch(
+    SeriesWork* series, std::vector<std::string> values,
+    KafkaConsumer::Done done) {
+    for (const auto& value : values) {
+        BroadcastTaskRequest task;
+        if (!task.ParseFromString(value)) {
+            LOG_ERROR("[Push] bad BroadcastTaskRequest, skipped");
+            continue;
+        }
+        const bool is_room = task.room_id() > 0 || task.scope() == "room" ||
+                             task.scope() == "chatroom";
+        ChatMessage msg;
+        msg.set_msg_id(task.task_id().empty()
+                           ? fmt::format("bcast-{}", NowMs())
+                           : task.task_id());
+        msg.set_session_id("broadcast");
+        msg.set_msg_seq(0);
+        msg.set_sender_id(0);
+        msg.set_timestamp_ms(NowMs());
+        msg.set_msg_type(MSG_TYPE_BROADCAST);
+        std::string content = task.content_json();
+        if (content.empty()) {
+            JsonObj frame;
+            frame.Str("type", "system_broadcast")
+                .Str("scope", is_room ? "room" : "all");
+            if (is_room) frame.I64("room_id", task.room_id());
+            JsonPutTextObj(&frame.Raw(), task.text());
+            content = frame.Dump();
+        }
+        msg.set_content_json(content);
+        for (const auto& [comet_id, addr] : comet_addrs_) {
+            (void)addr;
+            co_await PushBroadcastToComet(series, comet_id, &task, &msg);
+        }
+    }
+    done(true);
+}
+
+co::Task<void> PushHandler::PushBroadcastToComet(
+    SeriesWork* series, std::string comet_id, const BroadcastTaskRequest* task,
+    const ChatMessage* msg) {
+    if (!task || !msg) co_return;
+    const bool is_room = task->room_id() > 0 || task->scope() == "room" ||
+                         task->scope() == "chatroom";
+    PushToCometRequest req;
+    req.set_comet_id(comet_id);
+    *req.mutable_message() = *msg;
+    if (is_room) {
+        req.set_scene(SCENE_CHATROOM);
+        req.set_room_id(task->room_id());
+    }
+    const bool ok = co_await SendWithRetry(series, comet_id, &req);
+    if (!ok) {
+        LOG_ERROR("[Push] drop broadcast comet={} task={} room={}", comet_id,
+                  task->task_id(), is_room ? task->room_id() : 0);
     }
 }
 

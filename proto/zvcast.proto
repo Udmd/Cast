@@ -30,6 +30,7 @@ enum MsgType {
   MSG_TYPE_SYSTEM = 2;
   reserved 3, 4;
   MSG_TYPE_RECALL = 5;   // 撤回控制消息：content 引用被撤回的 msg_seq
+  MSG_TYPE_BROADCAST = 6; // 管理端全站/房间广播（不占会话序号、不落盘）
 }
 
 message ErrorInfo {
@@ -199,6 +200,16 @@ message PushToCometRequest {
   bool push_only = 17;
   // 聊天室 id（SCENE_CHATROOM 时 >0）；扩散记录 comet_id 为空、由 Job 扇出到其余 Comet。
   int64 room_id = 18;
+}
+
+// 广播第三路：Logic → Kafka topic broadcast_task → Job Push 广播消费组。
+// 不占会话序号、不入热窗口、不落 MySQL；Job 构造 ChatMessage 后调各 Comet RPC。
+message BroadcastTaskRequest {
+  string task_id = 1;      // bcast-{now_ms}-{rand}
+  string scope = 2;        // "all" | "room"
+  int64 room_id = 3;       // scope=room 时的目标聊天室
+  string content_json = 4; // 浏览器推送帧 JSON（system_broadcast）
+  string text = 5;         // 广播原文，便于排查/兼容
 }
 
 message PushToCometReply {

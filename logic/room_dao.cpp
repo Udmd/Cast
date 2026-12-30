@@ -1,6 +1,9 @@
 #include "room_dao.h"
 
+#include <ctime>
 #include <utility>
+
+#include "mysql_txn.h"
 
 #include "sql/room_sql.h"
 
@@ -94,6 +97,54 @@ void RoomDao::CreateRoom(SeriesWork* cur, const std::string& name,
                 });
         });
 }
+void RoomDao::CreateRoomWithOwnerRole(SeriesWork* cur, const std::string& name,
+                                      const std::string& description,
+                                      int64_t owner_id, int max_members,
+                                      Done cb) {
+    if (mysql_url_.empty() || name.empty() || owner_id <= 0) {
+        if (cb) cb(false, Chatroom{}, "invalid arguments");
+        return;
+    }
+    std::vector<MySQLTransactionStep> steps;
+    MySQLTransactionStep insert_room;
+    insert_room.name = "insert_room";
+    insert_room.sql =
+        sql::room::InsertRoom(name, description, owner_id, max_members);
+    steps.push_back(std::move(insert_room));
+    MySQLTransactionStep insert_member;
+    insert_member.name = "insert_owner_member";
+    insert_member.sql =
+        sql::room::InsertOwnerMemberByLastInsertId(owner_id, 2);
+    steps.push_back(std::move(insert_member));
+    push_mysql_transaction(
+        cur, mysql_url_, std::move(steps),
+        [name, description, owner_id, max_members, cb = std::move(cb)](
+            WFMySQLTask*, const MySQLTransactionResult& r) {
+            if (!cb) return;
+            if (!r.success) {
+                cb(false, Chatroom{},
+                   r.error_msg.empty() ? "create room failed" : r.error_msg);
+                return;
+            }
+            int64_t room_id = 0;
+            if (!r.step_results.empty()) {
+                room_id = static_cast<int64_t>(r.step_results[0].insert_id);
+            }
+            if (room_id <= 0) {
+                cb(false, Chatroom{}, "create room failed: invalid insert id");
+                return;
+            }
+            Chatroom room;
+            room.room_id = room_id;
+            room.name = name;
+            room.description = description;
+            room.owner_id = owner_id;
+            room.max_members = max_members;
+            room.created_at = static_cast<int64_t>(std::time(nullptr));
+            cb(true, room, {});
+        });
+}
+
 void RoomDao::JoinRoom(SeriesWork* cur, int64_t room_id, int64_t user_id,
                        BoolDone cb) {
     if (mysql_url_.empty() || room_id <= 0 || user_id <= 0) {
@@ -178,6 +229,53 @@ void RoomDao::ListUserRooms(SeriesWork* cur, int64_t user_id, ListDone cb) {
                 if (info.room.room_id > 0) out.push_back(std::move(info));
             }
             cb(true, std::move(out), {});
+        });
+}
+
+void RoomDao::ListRooms(SeriesWork* cur, int64_t offset, int limit,
+                        ListRoomsDone cb) {
+    if (mysql_url_.empty()) {
+        if (cb) cb(false, {}, 0, "room store unavailable");
+        return;
+    }
+    if (offset < 0) offset = 0;
+    if (limit <= 0) limit = 20;
+    if (limit > 200) limit = 200;
+    push_mysql_query(
+        cur, mysql_url_, sql::room::CountRooms(),
+        [this, cur, offset, limit, cb = std::move(cb)](
+            WFMySQLTask*, const MySQLQueryResult& c) {
+            if (!c.success) {
+                if (cb) {
+                    cb(false, {}, 0,
+                       c.error_msg.empty() ? "count rooms failed"
+                                           : c.error_msg);
+                }
+                return;
+            }
+            int64_t total = 0;
+            if (!c.rows.empty() && !c.rows[0].empty()) {
+                total = CellI64(c.rows[0][0]);
+            }
+            push_mysql_query(
+                cur, mysql_url_, sql::room::ListRooms(offset, limit),
+                [total, cb = std::move(cb)](WFMySQLTask*,
+                                            const MySQLQueryResult& r) {
+                    if (!cb) return;
+                    if (!r.success) {
+                        cb(false, {}, 0,
+                           r.error_msg.empty() ? "list rooms failed"
+                                               : r.error_msg);
+                        return;
+                    }
+                    std::vector<Chatroom> rooms;
+                    rooms.reserve(r.rows.size());
+                    for (const auto& row : r.rows) {
+                        Chatroom room = RoomFromRow(row);
+                        if (room.room_id > 0) rooms.push_back(std::move(room));
+                    }
+                    cb(true, std::move(rooms), total, {});
+                });
         });
 }
 

@@ -185,6 +185,15 @@ HttpApiServer::HttpApiServer(uint16_t port, Deps deps, const Config& config)
       trusted_proxies_(config.trusted_proxies),
       login_fail_max_(config.rate_limit_enabled ? config.login_fail_max : 0),
       login_lock_seconds_(config.login_lock_seconds),
+      admin_account_(config.admin_account.empty() ? "admin"
+                                                 : config.admin_account),
+      admin_password_hash_(
+          config.admin_password_hash.empty()
+              ? "0192023a7bbd73250516f069df18b500"
+              : config.admin_password_hash),
+      admin_user_id_(config.admin_user_id > 0 ? config.admin_user_id
+                                              : 900000001),
+      room_fanout_broadcast_(config.room_fanout_broadcast),
       server_(port, "logic_http_server") {
     if (rate_limit_enabled_) {
         rate_rules_ = ParseRateLimitRules(config.rate_limit_rules);
@@ -222,6 +231,7 @@ HttpApiServer::HttpApiServer(uint16_t port, Deps deps, const Config& config)
             }
         }
     }
+    if (admin_user_id_ > 0) admin_ids_.insert(admin_user_id_);
     {
         std::stringstream ss(config.admin_accounts);
         std::string item;
@@ -285,7 +295,9 @@ void HttpApiServer::onRequest(const RequestContextPtr& ctx) {
         {"/api/group/members", &HttpApiServer::handleGroupMembers},
         {"/api/group/member_list", &HttpApiServer::handleGroupMembers},
         {"/api/chatroom/create", &HttpApiServer::handleChatroomCreate},
-        {"/api/admin/chatroom/create", &HttpApiServer::handleChatroomCreate},
+        {"/api/admin/chatroom/create", &HttpApiServer::handleAdminChatroomCreate},
+        {"/api/admin/chatroom/list", &HttpApiServer::handleAdminChatroomList},
+        {"/api/admin/broadcast", &HttpApiServer::handleAdminBroadcast},
         {"/api/chatroom/join", &HttpApiServer::handleChatroomJoin},
         {"/api/chatroom/unsubscribe", &HttpApiServer::handleChatroomUnsubscribe},
         {"/api/chatroom/list", &HttpApiServer::handleChatroomList},
@@ -425,6 +437,16 @@ co::Task<void> HttpApiServer::DispatchWithUserRateLimit(
     co_await (this->*handler)(ctx);
 }
 
+co::Task<int64_t> HttpApiServer::RequireAdmin(RequestContextPtr ctx) {
+    const int64_t uid = co_await Authenticate(ctx);
+    if (uid <= 0) co_return 0;
+    if (uid != admin_user_id_) {
+        finish_error(ctx, 403, "admin privilege required");
+        co_return 0;
+    }
+    co_return uid;
+}
+
 co::Task<int64_t> HttpApiServer::Authenticate(RequestContextPtr ctx) {
     std::string token;
     const std::string auth = ctx->header("Authorization");
@@ -532,7 +554,8 @@ co::Task<void> HttpApiServer::IssueToken(RequestContextPtr ctx, int64_t user_id,
         finish_error(ctx, 500, "save token to redis failed");
         co_return;
     }
-    if (admin_ids_.count(user_id) > 0 || admin_accounts_.count(account) > 0) {
+    if (user_id == admin_user_id_ || admin_ids_.count(user_id) > 0 ||
+        admin_accounts_.count(account) > 0) {
         co_await deps_.redis->SetAdminFlag(request_series(ctx), user_id);
     }
     JsonObj data;

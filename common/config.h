@@ -18,7 +18,8 @@ struct Config {
 
     // ---- Kafka ----
     std::string kafka_brokers{"127.0.0.1:9092"};  // host:port,host:port
-    std::string kafka_push_topic{"push_to_comet"};  // 唯一的 topic
+    std::string kafka_push_topic{"push_to_comet"};  // 聊天消息 topic
+    std::string kafka_broadcast_topic{"broadcast_task"};  // 广播第三路 topic
     std::string kafka_consumer_group{"zvcast_group"};  // 基名；Job 再拼 _push/_persist
     std::string kafka_compression{"none"};  // none / lz4 / snappy / gzip / zstd
 
@@ -77,6 +78,13 @@ struct Config {
     // 管理员：逗号分隔 uid / account（也支持登录时写入 Redis admin:<uid>）
     std::string admin_user_ids;
     std::string admin_accounts{"admin"};
+
+    // ---- 管理员账号与鉴权 ----
+    // 管理员登录直接签发 Redis token，不读写 user 表；注册同名账号返回 409。
+    std::string admin_account{"admin"};
+    // 管理员密码哈希（前端提交的 MD5 十六进制）；默认 admin123 的 MD5。
+    std::string admin_password_hash{"0192023a7bbd73250516f069df18b500"};
+    int64_t admin_user_id{900000001};
 
     // ---- /api/sync ----
     // 单个会话一次最多返回的增量条数；超出时 has_more=true，客户端再走 history 翻页。
