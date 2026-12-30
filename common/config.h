@@ -106,6 +106,13 @@ struct Config {
     std::string send_rate_per_user{"50/s"};  // 每用户发言速率
     std::string send_rate_per_room{"100/s"}; // 每会话/房间发言速率
 
+    // ---- WebSocket 短票（/api/ws_ticket + Comet 本地 HMAC 验签）----
+    // secret 为空时 IssueWsTicket / VerifyWsTicket 一律失败（安全兜底）；
+    // Logic 与 Comet 必须配置同一个非空 secret。
+    std::string ws_ticket_secret;
+    int ws_ticket_ttl_sec{30};
+    bool ws_ticket_required{false};  // true=禁止回退 ?token=，只接受 ?ticket=
+
     // ---- 密码存储 ----
     // 服务端口令慢哈希策略：算法标识 + 统一迭代次数（登录/注册在 WFGoTask 执行）。
     // 算法支持 pbkdf2_sha256 / pbkdf2_sha512；存储格式 algo$iter$salt$hash。

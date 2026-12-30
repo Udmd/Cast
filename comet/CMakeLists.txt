@@ -6,6 +6,7 @@ add_executable(comet_server
   websocket_utils.cpp
   conn_registry.cpp
   token_open.cpp
+  ws_upgrade.cpp
   ws_server.cpp
   logic_srpc_client.cpp
   comet_push_service.cpp
@@ -14,6 +15,7 @@ add_executable(comet_server
 target_link_libraries(comet_server
   PRIVATE
     zvcast_core
+    zvcast_ticket
     zvcast_proto
     SRPC::srpc
     uWebSockets::uWS

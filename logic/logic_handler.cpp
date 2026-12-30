@@ -128,10 +128,16 @@ UpstreamSendFlow::Deps LogicHandler::MakeSendDeps() {
 co::Task<void> LogicHandler::VerifyToken(SeriesWork* series,
                                          const VerifyTokenRequest* req,
                                          VerifyTokenReply* resp) {
-    const int64_t uid = co_await redis_->GetUserIdByToken(series, req->token());
-    if (uid <= 0) {
-        SetError(resp->mutable_error(), 401, "invalid or expired token");
-        co_return;
+    int64_t uid = 0;
+    if (!req->fencing_token().empty() && req->user_id() > 0) {
+        // Comet 已本地验签短票；复用本 RPC 上报在线登记路由。
+        uid = req->user_id();
+    } else {
+        uid = co_await redis_->GetUserIdByToken(series, req->token());
+        if (uid <= 0) {
+            SetError(resp->mutable_error(), 401, "invalid or expired token");
+            co_return;
+        }
     }
     const bool routed =
         co_await redis_->AddRoute(series, uid, req->conn_id(), req->comet_id());

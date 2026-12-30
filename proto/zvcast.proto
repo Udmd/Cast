@@ -72,6 +72,10 @@ message VerifyTokenRequest {
   string comet_id = 2;
   string conn_id = 3;
   reserved 4, 5;
+  // Comet 本地验签 ?ticket= 后复用本 RPC 上报在线登记路由：
+  // user_id 为验签得到的 uid，fencing_token 为 Comet 启动期 fencing 标识。
+  int64 user_id = 6;
+  string fencing_token = 7;
 }
 
 message VerifyTokenReply {

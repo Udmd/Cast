@@ -22,6 +22,13 @@ class LogicClient {
         std::function<void(bool ok, UpstreamMessageReply reply)> cb) = 0;
     virtual void ReportOffline(int64_t uid, const std::string& conn_id,
                                std::function<void(bool ok)> cb) = 0;
+    // 本地短票验签通过后上报在线登记路由（复用 VerifyToken RPC）。
+    // 默认实现便于旧单测 mock；真实客户端在 LogicSrpcClient 中覆盖。
+    virtual void ReportOnline(int64_t uid, const std::string& conn_id,
+                              const std::string& fencing_token,
+                              std::function<void(bool ok)> cb) {
+        if (cb) cb(false);
+    }
 
     // 聊天室在线上报（默认空实现，便于单测 mock 只覆盖需要的接口）。
     // cb 参数是业务错误码：0=成功，403=非订阅者，409=stale fencing，503=依赖失败。

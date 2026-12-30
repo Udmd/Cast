@@ -93,6 +93,12 @@ WsServer::WsServer() = default;
 WsServer::~WsServer() { Stop(); }
 
 bool WsServer::Start(const Config& cfg, LogicClient* logic, ConnRegistry* registry) {
+    if (cfg.ws_ticket_required && cfg.ws_ticket_secret.empty()) {
+        LOG_ERROR(
+            "Comet startup refused: ws_ticket_required=true requires non-empty "
+            "ws_ticket_secret");
+        return false;
+    }
     if (started_.exchange(true)) return true;
     cfg_ = cfg;
     logic_ = logic;
@@ -171,6 +177,46 @@ void WsServer::HandleOpen(LoopSlot* slot, const std::shared_ptr<WsConnContext>& 
         return;
     }
     ctx->token = conn_token;
+
+    // 短票路径：upgrade 阶段已本地验签拿到 uid，open 后立刻挂表，
+    // 仅异步调 ReportOnline 登记路由（不在 loop 上同步等 RPC）。
+    if (ctx->user_id > 0) {
+        registry_->AddConn(ctx->user_id, conn_token, ctx->loop_index);
+        if (slot) slot->local_conns.push_back(conn_token);
+        const int64_t uid = ctx->user_id;
+        const std::string conn_id = ctx->conn_id;
+        logic_->ReportOnline(
+            uid, conn_id, boot_id_, [this, loop, conn_token, uid, conn_id](
+                                       bool ok) {
+                if (!ok) {
+                    LOG_WARN("ReportOnline failed uid={} conn={}", uid, conn_id);
+                    if (loop) {
+                        loop->defer([this, conn_token]() {
+                            auto resolved = conn_table_.Resolve(conn_token);
+                            if (!resolved) return;
+                            auto c = std::static_pointer_cast<WsConnContext>(
+                                resolved.owner);
+                            if (!c->closed.load(std::memory_order_acquire) &&
+                                c->ws) {
+                                c->ws->end(4001, "unauthorized");
+                            }
+                        });
+                    }
+                    return;
+                }
+                auto resolved = conn_table_.Resolve(conn_token);
+                bool alive = false;
+                if (resolved) {
+                    auto c =
+                        std::static_pointer_cast<WsConnContext>(resolved.owner);
+                    alive = !c->closed.load(std::memory_order_acquire);
+                }
+                if (!alive) {
+                    logic_->ReportOffline(uid, conn_id, [](bool) {});
+                }
+            });
+        return;
+    }
 
     auto hop = std::make_shared<TokenOpenCtx>();
     hop->logic = logic_;
@@ -642,17 +688,28 @@ void WsServer::ThreadMain(LoopSlot* slot) {
                             return;
                         }
                     }
-                    // 握手线程不做 RPC：只收下 token，open 之后再异步验。
-                    // （token 明文在 URL 里会进日志，缺口 G6，v0.6 改短票。）
+                    // upgrade 阶段本地验签 ?ticket=（HMAC + 单机防重放，无 RPC）；
+                    // 无 ticket 时按 ws_ticket_required 决定是否回退 ?token=。
+                    std::string ticket(req->getQuery("ticket"));
                     std::string token(req->getQuery("token"));
-                    if (token.empty()) {
+                    const WsUpgradeAuthResult auth = AuthenticateWsUpgrade(
+                        ticket, token, cfg_, &ticket_replay_guard_);
+                    if (!auth.allowed) {
                         res->writeStatus("401 Unauthorized")->end("unauthorized");
                         return;
                     }
                     PerSocketData data;
                     data.ctx = std::make_shared<WsConnContext>();
                     data.ctx->loop_index = loop_index;
-                    data.ctx->pending_token = std::move(token);
+                    if (auth.use_ticket && auth.user_id > 0) {
+                        // 短票已在 upgrade 阶段确认身份，open 后仅异步上报在线。
+                        data.ctx->user_id = auth.user_id;
+                        data.ctx->pending_token.clear();
+                    } else {
+                        data.ctx->pending_token =
+                            auth.pending_token.empty() ? std::move(token)
+                                                       : auth.pending_token;
+                    }
                     data.ctx->conn_id = fmt::format(
                         "{}:{}:{}", cfg_.comet_id, boot_id_,
                         conn_id_counter_.fetch_add(1, std::memory_order_relaxed));

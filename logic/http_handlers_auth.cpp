@@ -10,6 +10,7 @@
 #include "json_util.h"
 #include "logging.h"
 #include "password_work.h"
+#include "ws_ticket.h"
 
 namespace zvcast {
 
@@ -246,6 +247,27 @@ co::Task<void> HttpApiServer::handleLogin(RequestContextPtr ctx) {
     co_await IssueToken(ctx, user.id, user.name, user.account);
 }
 
+
+
+// 签发 WebSocket 短票：必须带有效 Bearer token；secret 为空返回 503。
+co::Task<void> HttpApiServer::handleWsTicket(RequestContextPtr ctx) {
+    const int64_t user_id = co_await Authenticate(ctx);
+    if (user_id <= 0) co_return;
+    if (ws_ticket_secret_.empty()) {
+        finish_error(ctx, 503, "ws ticket unavailable: secret not configured");
+        co_return;
+    }
+    const int ttl = ws_ticket_ttl_sec_ > 0 ? ws_ticket_ttl_sec_ : 30;
+    std::string ticket;
+    int64_t expires_at = 0;
+    if (!IssueWsTicket(ws_ticket_secret_, user_id, ttl, &ticket, &expires_at)) {
+        finish_error(ctx, 500, "issue ws ticket failed");
+        co_return;
+    }
+    JsonObj data;
+    data.Str("ticket", ticket).I64("expires_at", expires_at);
+    finish_json(ctx, 0, "ok", data.Dump());
+}
 
 // 查询用户公开信息（用于 Web 显示对方名字）：body {"user_id": 2} 或 {"account":"bob"}
 co::Task<void> HttpApiServer::handleUserInfo(RequestContextPtr ctx) {

@@ -11,6 +11,7 @@
 #include "conn_registry.h"
 #include "conn_table.h"
 #include "rate_limit.h"
+#include "ws_upgrade.h"
 
 namespace zvcast {
 
@@ -93,6 +94,7 @@ class WsServer {
     ConnTable conn_table_;                 // token → weak ctx + loop_index
     std::vector<std::unique_ptr<LoopSlot>> loops_;  // 一条 loop 一条 pthread
     RateSpec handshake_spec_;              // 每 loop 分摊后的握手限速
+    WsTicketReplayGuard ticket_replay_guard_;  // 本台 Comet 进程内短票防重放
 };
 
 }  // namespace zvcast

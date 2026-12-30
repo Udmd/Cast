@@ -14,15 +14,21 @@
 
 namespace zvcast {
 
-void RunComet(const Config& cfg) {
+int RunComet(const Config& cfg) {
     std::signal(SIGPIPE, SIG_IGN);
+    if (cfg.ws_ticket_required && cfg.ws_ticket_secret.empty()) {
+        LOG_ERROR(
+            "Comet startup refused: ws_ticket_required=true requires non-empty "
+            "ws_ticket_secret");
+        return 1;
+    }
     InitWorkflowRuntime(cfg.poller_threads, cfg.handler_threads,
                         cfg.compute_threads);
 
     LogicSrpcClient logic;
     if (!logic.Init(cfg.logic_grpc_target, cfg.comet_id)) {
         LOG_ERROR("LogicSrpcClient init failed");
-        return;
+        return 1;
     }
 
     // 启动顺序：先起 Push :9205（Job 只连这个口），再开 WS :9200 接浏览器。
@@ -31,12 +37,12 @@ void RunComet(const Config& cfg) {
     CometPushService push(&ws);
     if (!push.Start(cfg.listen_addr, cfg.comet_grpc_port)) {
         LOG_ERROR("Comet push start failed");
-        return;
+        return 1;
     }
     if (!ws.Start(cfg, &logic, &registry)) {
         LOG_ERROR("WsServer start failed");
         push.Stop();
-        return;
+        return 1;
     }
 
     InstallSignalHandler();
@@ -49,6 +55,7 @@ void RunComet(const Config& cfg) {
     ws.Stop();
     push.Stop();
     LOG_INFO("Comet shutdown complete");
+    return 0;
 }
 
 }  // namespace zvcast

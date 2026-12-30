@@ -253,6 +253,13 @@ Config LoadConfig(const std::string& path) {
             cfg.send_rate_per_user = value;
         else if (key == "send_rate_per_room")
             cfg.send_rate_per_room = value;
+        else if (key == "ws_ticket_secret")
+            cfg.ws_ticket_secret = value;
+        else if (key == "ws_ticket_ttl_sec")
+            cfg.ws_ticket_ttl_sec = as_int(cfg.ws_ticket_ttl_sec);
+        else if (key == "ws_ticket_required")
+            cfg.ws_ticket_required =
+                ParseBoolOr(key, value, cfg.ws_ticket_required);
         else if (key == "cors_allow_origin")
             cfg.cors_allow_origin = value;
         else if (key == "log_level")

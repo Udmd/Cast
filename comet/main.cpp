@@ -62,6 +62,5 @@ int main(int argc, char** argv) {
 
     zvcast::Config cfg = zvcast::LoadConfig(config_path);
     zvcast::Logging logging("comet", {.level = cfg.log_level});
-    zvcast::RunComet(cfg);
-    return 0;
+    return zvcast::RunComet(cfg);
 }

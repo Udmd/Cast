@@ -46,6 +46,7 @@ target_link_libraries(logic_server
     zvcast_http
     zvcast_proto
     zvcast_redis
+    zvcast_ticket
     SRPC::srpc
     pthread
 )

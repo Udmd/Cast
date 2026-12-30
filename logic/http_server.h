@@ -84,6 +84,7 @@ class HttpApiServer {
     // HTTP 发消息：与 WS SendUpstreamMessage 共用 UpstreamSendFlow。
     co::Task<void> handleMessageSend(RequestContextPtr ctx);
     // 管理端：管理员建聊天室 / 房间列表 / 广播。
+    co::Task<void> handleWsTicket(RequestContextPtr ctx);
     co::Task<void> handleAdminChatroomCreate(RequestContextPtr ctx);
     co::Task<void> handleAdminChatroomList(RequestContextPtr ctx);
     co::Task<void> handleAdminBroadcast(RequestContextPtr ctx);
@@ -144,6 +145,8 @@ class HttpApiServer {
     std::string admin_password_hash_{"0192023a7bbd73250516f069df18b500"};
     int64_t admin_user_id_{900000001};
     bool room_fanout_broadcast_{true};
+    std::string ws_ticket_secret_;
+    int ws_ticket_ttl_sec_{30};
     ::zvcast::net::HttpServerLite server_;  // workflow HTTP 监听
 };
 

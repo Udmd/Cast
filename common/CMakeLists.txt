@@ -27,6 +27,16 @@ target_link_libraries(zvcast_core
     Threads::Threads
 )
 
+# 公共短票库：Logic 签发、Comet 本地验签共用同一份 HMAC 实现。
+add_library(zvcast_ticket
+  ws_ticket.cpp
+)
+zvcast_common_includes(zvcast_ticket)
+target_link_libraries(zvcast_ticket
+  PUBLIC
+    OpenSSL::Crypto
+)
+
 add_library(zvcast_mysql
   wf_mysql.cpp
   mysql_txn.cpp

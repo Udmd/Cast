@@ -109,6 +109,25 @@ bool LogicSrpcClient::SendUpstream(
     return true;
 }
 
+void LogicSrpcClient::ReportOnline(int64_t uid, const std::string& conn_id,
+                                   const std::string& fencing_token,
+                                   std::function<void(bool ok)> cb) {
+    if (uid <= 0 || !impl_->client) {
+        if (cb) cb(false);
+        return;
+    }
+    VerifyTokenRequest req;
+    req.set_user_id(uid);
+    req.set_fencing_token(fencing_token);
+    req.set_comet_id(impl_->comet_id);
+    req.set_conn_id(conn_id);
+    Call<VerifyTokenRequest, VerifyTokenReply>(
+        impl_->client.get(), &LogicService::SRPCClient::create_VerifyToken_task,
+        req, 2000, true, [cb = std::move(cb)](bool ok, VerifyTokenReply resp) {
+            if (cb) cb(ok && resp.user_id() > 0);
+        });
+}
+
 void LogicSrpcClient::ReportOffline(int64_t uid, const std::string& conn_id,
                                     std::function<void(bool ok)> cb) {
     if (!impl_->client) {

@@ -85,7 +85,7 @@ def run(args: argparse.Namespace) -> int:
     st, _ = http.post("/api/session/list_single", {}, headers=bearer("deadbeef"))
     check.ok("bad token -> 401", st == 401, st)
     st, _ = http.post("/api/message/send", {}, headers=bearer(alice["token"]))
-    check.ok("HTTP send removed -> 404", st == 404, st)
+    check.ok("HTTP send invalid body -> 400", st == 400, st)
 
     # ---- WS 握手 ----
     bad = Ws(args.comet_host, args.comet_port, "")

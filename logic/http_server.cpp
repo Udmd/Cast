@@ -194,6 +194,10 @@ HttpApiServer::HttpApiServer(uint16_t port, Deps deps, const Config& config)
       admin_user_id_(config.admin_user_id > 0 ? config.admin_user_id
                                               : 900000001),
       room_fanout_broadcast_(config.room_fanout_broadcast),
+      ws_ticket_secret_(config.ws_ticket_secret),
+      ws_ticket_ttl_sec_(config.ws_ticket_ttl_sec > 0
+                             ? config.ws_ticket_ttl_sec
+                             : 30),
       server_(port, "logic_http_server") {
     if (rate_limit_enabled_) {
         rate_rules_ = ParseRateLimitRules(config.rate_limit_rules);
@@ -268,6 +272,7 @@ void HttpApiServer::onRequest(const RequestContextPtr& ctx) {
     static const std::unordered_map<std::string, Handler> kRoutes = {
         {"/api/register", &HttpApiServer::handleRegister},
         {"/api/login", &HttpApiServer::handleLogin},
+        {"/api/ws_ticket", &HttpApiServer::handleWsTicket},
         {"/api/session/list_single", &HttpApiServer::handleSingleSessionList},
         {"/api/session/history", &HttpApiServer::handleHistory},
         {"/api/session/mark_read", &HttpApiServer::handleMarkRead},
